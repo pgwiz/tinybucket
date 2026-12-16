@@ -22,6 +22,7 @@ struct Config {
     data_dir: PathBuf,
     admin_key: String,
     signing_secret: Vec<u8>,
+    public_host: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -849,6 +850,12 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
     }
 }
 
+fn vhost_bucket(host: &str, public_host: &str) -> Option<String> {
+    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let suffix = format!(".{}", public_host);
+    let prefix = host.strip_suffix(&suffix)?;
+    if valid_bucket(prefix) && !prefix.contains('.') { Some(prefix.to_string()) } else { None }
+}
 fn handle(state: Arc<State>, mut req: Request) {
     let method = req.method().clone();
     let url = req.url().to_string();
@@ -858,7 +865,13 @@ fn handle(state: Arc<State>, mut req: Request) {
     };
     let query = parse_query(&qs);
     let path = url_decode(&path_raw);
-    let seg: Vec<String> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+    let mut seg: Vec<String> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+    // Phase 20: virtual-host-style bucket.host/key (path-style still works).
+    if seg.first().map(|s| s.as_str()) != Some("api") {
+        if let Some(b) = header(&req, "Host").and_then(|h| vhost_bucket(&h, &state.cfg.public_host)) {
+            if seg.first() != Some(&b) { seg.insert(0, b); }
+        }
+    }
 
     if method == Method::Options {
         let mut resp = Response::empty(StatusCode(204));
@@ -1290,6 +1303,7 @@ fn load_config() -> Config {
         data_dir,
         admin_key: std::env::var("ADMIN_KEY").unwrap_or_default(),
         signing_secret,
+        public_host: std::env::var("PUBLIC_HOST").unwrap_or_else(|_| "bucket.pgwiz.cloud".into()),
     }
 }
 
@@ -1341,6 +1355,12 @@ mod tests {
     fn url_codec() {
         assert_eq!(url_decode("a%20b%2Fc"), "a b/c");
         assert_eq!(url_encode("a b/c"), "a%20b/c");
+    }
+    #[test]
+    fn vhost() {
+        assert_eq!(vhost_bucket("backups.bucket.pgwiz.cloud", "bucket.pgwiz.cloud").as_deref(), Some("backups"));
+        assert_eq!(vhost_bucket("bucket.pgwiz.cloud", "bucket.pgwiz.cloud"), None);
+        assert_eq!(vhost_bucket("a.b.bucket.pgwiz.cloud:443", "bucket.pgwiz.cloud"), None);
     }
     #[test]
     fn hash_known() {
