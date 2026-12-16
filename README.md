@@ -8,7 +8,7 @@ Built so it can **temporarily swap in for Cloudflare R2**: existing S3 clients
 (boto3, aws-cli, rclone, OTA publish scripts) keep working by changing only the
 endpoint and keys.
 
-## Features (v0.1)
+## Features (v0.2, phases 1-50)
 
 - Buckets, scoped access keys (read/write/readwrite), public-read toggle
 - **Object versioning** — enable/suspend, version ids, delete markers, list versions
@@ -20,6 +20,15 @@ endpoint and keys.
 - CORS for the browser dashboard
 - Dashboard: buckets/objects/keys, multipart upload with progress,
   presigned download links, versioning/public toggles, live backend RAM
+- Virtual-host + path-style, Cache-Control, metadata, tagging, lifecycle,
+  bucket policies, per-key quotas/usage, audit log with rotation
+- Backup app: client-side encryption, snapshots, dedup (hardlinks),
+  per-bucket gzip compression, backup agent, restore CLI, integrity
+  scrubber, object lock/WORM + legal hold, replication, webhooks
+- External tiers (encrypted blobs, index stays local): Google Drive,
+  Dropbox, Google Photos sink, Telegram cold tier; MEGA researched and
+  rejected (no official API/ToS risk - docs/MEGA-RESEARCH.md)
+- Tiering policy planner, tier health, restore drill, swap-drill tooling
 
 Roadmap: [docs/ROADMAP-50-PHASES.md](docs/ROADMAP-50-PHASES.md) — 50 phases
 including Google Drive/Photos, Dropbox, MEGA research, Telegram cold tier.
@@ -61,9 +70,10 @@ s3 = boto3.client("s3", endpoint_url="https://bucket.example.com", region_name="
 s3.upload_file("dukani-pos.apk", "ota-updates", "mobile/dukani-pos-latest.apk")
 ```
 
-Honest limits vs R2: no edge cache/CDN, single VPS bandwidth, path-style only
-(virtual-host is roadmap phase 20). Keep R2 primary for public OTA; TinyBucket
-is the owned backup/mirror and emergency swap.
+Honest limits vs R2: no edge cache/CDN, single VPS bandwidth. Path-style and
+virtual-host both work. Keep R2 primary for public OTA until the phase-50
+swap drill week proves Kenya download speeds; TinyBucket is the owned
+backup/mirror and emergency swap.
 
 ## API quick reference
 
