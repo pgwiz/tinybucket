@@ -1126,6 +1126,69 @@ fn handle(state: Arc<State>, mut req: Request) {
             return json(req, 200, serde_json::json!({"bucket": bucket, "public_read": cfg.public_read, "public_prefixes": cfg.public_prefixes, "deny_by_default": true}));
         }
     }
+    // Phase 32: snapshot manifests (named restore points)
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "snapshots" {
+        let bucket = seg[2].clone();
+        if !valid_bucket(&bucket) || !state.bucket_dir(&bucket).is_dir() { return err(req, 404, "bucket not found"); }
+        let dir = state.bucket_dir(&bucket).join("snapshots");
+        match method {
+            Method::Post => {
+                if !auth(&state, &req, Some(&bucket)).can_write() { return err(req, 403, "write required"); }
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let name = v["name"].as_str().unwrap_or("").to_string();
+                let prefix = v["prefix"].as_str().unwrap_or("").to_string();
+                let id = format!("{}-{}", now(), random_hex(4));
+                let objs = state.list_objects(&bucket, &prefix);
+                let manifest = serde_json::json!({"id": id, "name": name, "bucket": bucket,
+                    "prefix": prefix, "created": now(),
+                    "objects": objs.iter().map(|o| serde_json::json!({"key": o.key, "size": o.size,
+                        "etag": o.etag, "version_id": o.version_id, "modified": o.modified})).collect::<Vec<_>>(),
+                    "total_bytes": objs.iter().map(|o| o.size).sum::<u64>()});
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(dir.join(format!("{}.json", id)), manifest.to_string());
+                return json(req, 201, manifest);
+            }
+            Method::Get => {
+                if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+                let mut out = Vec::new();
+                if let Ok(rd) = fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        if let Ok(t) = fs::read_to_string(e.path()) {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                                out.push(serde_json::json!({"id": v["id"], "name": v["name"],
+                                    "created": v["created"], "total_bytes": v["total_bytes"],
+                                    "objects": v["objects"].as_array().map(|a| a.len()).unwrap_or(0)}));
+                            }
+                        }
+                    }
+                }
+                out.sort_by_key(|v| v["created"].as_u64().unwrap_or(0));
+                return json(req, 200, serde_json::json!({"bucket": bucket, "snapshots": out}));
+            }
+            _ => return err(req, 405, "method not allowed"),
+        }
+    }
+    if seg.len() == 5 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "snapshots" {
+        let bucket = seg[2].clone(); let id = seg[4].clone();
+        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return err(req, 400, "bad snapshot id"); }
+        let file = state.bucket_dir(&bucket).join("snapshots").join(format!("{}.json", id));
+        match method {
+            Method::Get => {
+                if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+                match fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+                    Some(v) => return json(req, 200, v),
+                    None => return err(req, 404, "snapshot not found"),
+                }
+            }
+            Method::Delete => {
+                if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+                let _ = fs::remove_file(&file);
+                return json(req, 200, serde_json::json!({"deleted": id}));
+            }
+            _ => return err(req, 405, "method not allowed"),
+        }
+    }
     if seg == ["api", "audit"] && method == Method::Get {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         let tail: usize = query.get("tail").and_then(|v| v.parse().ok()).unwrap_or(100).min(1000);
