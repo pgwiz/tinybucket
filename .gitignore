@@ -3,3 +3,7 @@ frontend/node_modules/
 frontend/dist/
 data/
 *.log
+.tbtest-data/
+.tbtest*
+dist/
+backend/target/
