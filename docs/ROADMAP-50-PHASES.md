@@ -77,10 +77,10 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 30. ✅ Audit log (who/what/when) with rotation.
 
 ### Backup-app features
-31. ✅ Client-side encryption option (age/XChaCha) before upload, key never on server.
+31. ✅ Client-side encryption (AES-256-CTR + HMAC, scripts/tb-crypt.py) before upload, key never on server.
 32. ✅ Snapshot manifests: named backup sets, restore point listing.
 33. ✅ Deduplication by content hash across buckets.
-34. ✅ Compression option (zstd) per bucket.
+34. ✅ Compression option (gzip, transparent) per bucket.
 35. ✅ Scheduled backup agent (folders/DB dumps → bucket, retention keep-N).
 36. ✅ Restore CLI: list snapshots, restore file/folder, verify checksums.
 37. ✅ Integrity scrubber: periodic hash verify, report bit-rot.
@@ -96,11 +96,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 45. ✅ Telegram cold tier: chunked encrypted blobs to private channel, index local.
 46. ✅ MEGA research spike: supported API/ToS verdict before any code.
 47. ✅ Tiering policy: hot local → warm Drive/Dropbox → cold Telegram, lifecycle-driven.
-<<<<<<< HEAD
-48. ⬜ Restore-from-tier drill + tier health checks in dashboard.
-=======
 48. ✅ Restore-from-tier drill + tier health checks in dashboard.
->>>>>>> main
 
 ### Release & ops
 49. ✅ GitHub Releases: precompiled binaries (linux x86_64/aarch64, windows, macos)
