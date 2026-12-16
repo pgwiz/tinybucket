@@ -507,6 +507,25 @@ fn public_allowed(state: &State, bucket: &str, key: &str) -> bool {
     let cfg = state.bucket_config(bucket);
     cfg.public_read || cfg.public_prefixes.iter().any(|p| key.starts_with(p.as_str()))
 }
+fn request_key_id(req: &Request, query: &HashMap<String, String>) -> Option<String> {
+    if let Some(id) = header(req, "X-Access-Key-Id") { return Some(id); }
+    if let Some(c) = query.get("X-Amz-Credential") { return c.split('/').next().map(|x| x.to_string()); }
+    if let Some(a) = header(req, "Authorization") {
+        if let Some(c) = a.split("Credential=").nth(1) { return c.split('/').next().map(|x| x.to_string()); }
+        if let Some(t) = a.strip_prefix("Bearer ") {
+            if let Some((id, _)) = t.split_once('.') { return Some(id.to_string()); }
+        }
+    }
+    None
+}
+fn quota_exceeded(state: &State, bucket: &str, req: &Request, query: &HashMap<String, String>, incoming: u64) -> bool {
+    let Some(id) = request_key_id(req, query) else { return false };
+    let quota = { let keys = state.keys.lock().unwrap();
+        keys.iter().find(|k| k.id == id && k.bucket == bucket).map(|k| k.quota_bytes).unwrap_or(0) };
+    if quota == 0 { return false; }
+    let used: u64 = state.list_objects(bucket, "").iter().map(|o| o.size).sum();
+    used.saturating_add(incoming) > quota
+}
 fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
              query: HashMap<String, String>, path_raw: String) {
     let method = req.method().clone();
@@ -617,7 +636,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             }
             Method::Get => {
                 // ListObjects V1/V2
-                if !perm.can_read() && !public_allowed(&state, &bucket, &key) {
+                if !perm.can_read() && !state.bucket_config(&bucket).public_read {
                     return s3_error(req, 403, "AccessDenied", "read required");
                 }
                 if !state.bucket_dir(&bucket).is_dir() {
@@ -831,13 +850,17 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             impl Read for ReqReader<'_> {
                 fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.as_reader().read(buf) }
             }
-            let mut reader = ReqReader(&mut req);
             let cc = header(&req, "Cache-Control").unwrap_or_default();
+            let incoming: u64 = header(&req, "Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if quota_exceeded(&state, &bucket, &req, &query, incoming) {
+                return s3_error(req, 413, "QuotaExceeded", "per-key quota exceeded");
+            }
             let mut metadata = HashMap::new();
             for h in req.headers() {
                 let n = h.field.as_str().as_str().to_ascii_lowercase();
                 if let Some(k) = n.strip_prefix("x-amz-meta-") { metadata.insert(k.to_string(), h.value.as_str().to_string()); }
             }
+            let mut reader = ReqReader(&mut req);
             match store_stream_full(&state, &bucket, &key, &ct, &cc, metadata, &mut reader) {
                 Ok(m) => {
                     let mut resp = Response::empty(StatusCode(200));
@@ -945,6 +968,10 @@ fn handle(state: Arc<State>, mut req: Request) {
         }
     }
 
+    if let Some(id) = request_key_id(&req, &query) {
+        let mut keys = state.keys.lock().unwrap();
+        if let Some(k) = keys.iter_mut().find(|k| k.id == id) { k.requests += 1; }
+    }
     if method == Method::Options {
         let mut resp = Response::empty(StatusCode(204));
         for h in cors_headers(&req) { resp.add_header(h); }
@@ -1090,7 +1117,9 @@ fn handle(state: Arc<State>, mut req: Request) {
                 out.push(serde_json::json!({"bucket": name, "objects": objs.len(), "bytes": objs.iter().map(|o| o.size).sum::<u64>()}));
             }
         }
-        return json(req, 200, serde_json::json!({"usage": out}));
+        let keys: Vec<_> = { let ks = state.keys.lock().unwrap();
+            ks.iter().map(|k| serde_json::json!({"id": k.id, "bucket": k.bucket, "quota_bytes": k.quota_bytes, "requests": k.requests})).collect() };
+        return json(req, 200, serde_json::json!({"usage": out, "keys": keys}));
     }
     if seg == ["api", "admin", "lifecycle", "run"] && method == Method::Post {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
@@ -1153,7 +1182,7 @@ fn handle(state: Arc<State>, mut req: Request) {
             Method::Get => {
                 let keys = state.keys.lock().unwrap();
                 let list: Vec<_> = keys.iter().map(|k| serde_json::json!({
-                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created, "quota_bytes": k.quota_bytes
+                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created, "quota_bytes": k.quota_bytes, "requests": k.requests
                 })).collect();
                 return json(req, 200, serde_json::json!({"keys": list}));
             }
@@ -1344,6 +1373,8 @@ fn handle(state: Arc<State>, mut req: Request) {
                     || presigned_ok(&state, "PUT", &bucket, &key, &query);
                 if !allowed { return err(req, 403, "write required"); }
                 if !state.bucket_dir(&bucket).is_dir() { return err(req, 404, "bucket not found"); }
+                let incoming: u64 = header(&req, "Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                if quota_exceeded(&state, &bucket, &req, &query, incoming) { return err(req, 413, "per-key quota exceeded"); }
                 let ct = header(&req, "Content-Type").unwrap_or_else(|| "application/octet-stream".into());
                 // Take reader out via a wrapper: tiny_http Request implements Read through as_reader.
                 struct ReqReader<'a>(&'a mut Request);
