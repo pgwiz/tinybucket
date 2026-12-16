@@ -951,6 +951,20 @@ fn vhost_bucket(host: &str, public_host: &str) -> Option<String> {
     let prefix = host.strip_suffix(&suffix)?;
     if valid_bucket(prefix) && !prefix.contains('.') { Some(prefix.to_string()) } else { None }
 }
+fn audit(state: &State, method: &str, path: &str, key_id: Option<&str>, remote: &str) {
+    // Phase 30: append-only JSONL audit log with size rotation (10 MB, keep .1).
+    let path_file = state.cfg.data_dir.join("audit.log");
+    if let Ok(m) = fs::metadata(&path_file) {
+        if m.len() > 10_000_000 {
+            let _ = fs::rename(&path_file, state.cfg.data_dir.join("audit.log.1"));
+        }
+    }
+    let line = serde_json::json!({"ts": now(), "method": method, "path": path,
+        "key_id": key_id.unwrap_or(""), "remote": remote}).to_string();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path_file) {
+        let _ = writeln!(f, "{}", line);
+    }
+}
 fn handle(state: Arc<State>, mut req: Request) {
     let method = req.method().clone();
     let url = req.url().to_string();
@@ -968,9 +982,14 @@ fn handle(state: Arc<State>, mut req: Request) {
         }
     }
 
-    if let Some(id) = request_key_id(&req, &query) {
+    let key_id = request_key_id(&req, &query);
+    if let Some(id) = &key_id {
         let mut keys = state.keys.lock().unwrap();
-        if let Some(k) = keys.iter_mut().find(|k| k.id == id) { k.requests += 1; }
+        if let Some(k) = keys.iter_mut().find(|k| &k.id == id) { k.requests += 1; }
+    }
+    if method != Method::Options && seg != ["healthz"] {
+        let remote = req.remote_addr().map(|a| a.to_string()).unwrap_or_default();
+        audit(&state, &format!("{:?}", method).to_uppercase(), &path, key_id.as_deref(), &remote);
     }
     if method == Method::Options {
         let mut resp = Response::empty(StatusCode(204));
@@ -1106,6 +1125,16 @@ fn handle(state: Arc<State>, mut req: Request) {
             let cfg = state.bucket_config(&bucket);
             return json(req, 200, serde_json::json!({"bucket": bucket, "public_read": cfg.public_read, "public_prefixes": cfg.public_prefixes, "deny_by_default": true}));
         }
+    }
+    if seg == ["api", "audit"] && method == Method::Get {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let tail: usize = query.get("tail").and_then(|v| v.parse().ok()).unwrap_or(100).min(1000);
+        let text = fs::read_to_string(state.cfg.data_dir.join("audit.log")).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(tail);
+        let entries: Vec<serde_json::Value> = lines[start..].iter()
+            .filter_map(|l| serde_json::from_str(l).ok()).collect();
+        return json(req, 200, serde_json::json!({"entries": entries}));
     }
     if seg == ["api", "usage"] && method == Method::Get {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
