@@ -53,6 +53,8 @@ struct ObjectMeta {
     delete_marker: bool,
     #[serde(default)]
     cache_control: String,
+    #[serde(default)]
+    metadata: HashMap<String, String>,
 }
 fn default_version() -> String { "null".to_string() }
 
@@ -298,6 +300,9 @@ fn store_stream<R: Read>(state: &State, bucket: &str, key: &str, content_type: &
     store_stream_cc(state, bucket, key, content_type, "", reader)
 }
 fn store_stream_cc<R: Read>(state: &State, bucket: &str, key: &str, content_type: &str, cache_control: &str, reader: &mut R) -> io::Result<ObjectMeta> {
+    store_stream_full(state, bucket, key, content_type, cache_control, HashMap::new(), reader)
+}
+fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_type: &str, cache_control: &str, metadata: HashMap<String, String>, reader: &mut R) -> io::Result<ObjectMeta> {
     let versioning = state.bucket_config(bucket).versioning;
     let version_id = if versioning { random_hex(12) } else { "null".to_string() };
     let (data_path, meta_path) = state.object_paths(bucket, key, &version_id);
@@ -322,7 +327,7 @@ fn store_stream_cc<R: Read>(state: &State, bucket: &str, key: &str, content_type
     let meta = ObjectMeta {
         key: key.to_string(), size, etag: hex(&hasher.finalize()),
         content_type: content_type.to_string(), modified: now(),
-        version_id, seq, delete_marker: false, cache_control: cache_control.to_string(),
+        version_id, seq, delete_marker: false, cache_control: cache_control.to_string(), metadata,
     };
     fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
     Ok(meta)
@@ -780,7 +785,12 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             }
             let mut reader = ReqReader(&mut req);
             let cc = header(&req, "Cache-Control").unwrap_or_default();
-            match store_stream_cc(&state, &bucket, &key, &ct, &cc, &mut reader) {
+            let mut metadata = HashMap::new();
+            for h in req.headers() {
+                let n = h.field.as_str().as_str().to_ascii_lowercase();
+                if let Some(k) = n.strip_prefix("x-amz-meta-") { metadata.insert(k.to_string(), h.value.as_str().to_string()); }
+            }
+            match store_stream_full(&state, &bucket, &key, &ct, &cc, metadata, &mut reader) {
                 Ok(m) => {
                     let mut resp = Response::empty(StatusCode(200));
                     for h in cors_headers(&req) { resp.add_header(h); }
@@ -821,6 +831,9 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             resp.add_header(Header::from_bytes(&b"Content-Type"[..], meta.content_type.as_bytes()).unwrap());
             resp.add_header(Header::from_bytes(&b"ETag"[..], format!("\"{}\"", meta.etag).as_bytes()).unwrap());
             resp.add_header(Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap());
+            for (k, v) in &meta.metadata {
+                if let Ok(h) = Header::from_bytes(format!("x-amz-meta-{}", k).as_bytes(), v.as_bytes()) { resp.add_header(h); }
+            }
             resp.add_header(Header::from_bytes(&b"x-amz-version-id"[..], meta.version_id.as_bytes()).unwrap());
             if !meta.cache_control.is_empty() {
                 resp.add_header(Header::from_bytes(&b"Cache-Control"[..], meta.cache_control.as_bytes()).unwrap());
@@ -847,7 +860,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                 let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                     content_type: String::new(), modified: now(), version_id,
-                    seq, delete_marker: true, cache_control: String::new() };
+                    seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new() };
                 let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
             } else if let Some(m) = state.latest_meta(&bucket, &key, None) {
                 let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
@@ -1276,7 +1289,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                     let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                         content_type: String::new(), modified: now(), version_id: version_id.clone(),
-                        seq, delete_marker: true, cache_control: String::new() };
+                        seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new() };
                     let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
                     return json(req, 200, serde_json::json!({"deleted": key, "delete_marker": true, "version_id": version_id}));
                 }
