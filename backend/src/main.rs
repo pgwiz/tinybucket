@@ -1251,6 +1251,37 @@ fn handle(state: Arc<State>, mut req: Request) {
             return json(req, 200, serde_json::json!({"bucket": bucket, "compression": cfg.compression, "encoding": "gzip"}));
         }
     }
+    if seg == ["api", "admin", "scrub"] && method == Method::Post {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let only = v["bucket"].as_str().unwrap_or("").to_string();
+        let mut checked = 0u64; let mut ok = 0u64; let mut bad: Vec<serde_json::Value> = Vec::new();
+        let mut names = Vec::new();
+        if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+            for e in rd.flatten() { names.push(e.file_name().to_string_lossy().into_owned()); }
+        }
+        for name in names {
+            if !only.is_empty() && name != only { continue; }
+            for m in state.all_versions(&name, "") {
+                if m.delete_marker { continue; }
+                checked += 1;
+                match object_reader(&state, &name, &m) {
+                    Ok(mut r) => {
+                        let mut hasher = Sha256::new(); let mut buf = [0u8; 65536]; let mut size = 0u64;
+                        loop { match r.read(&mut buf) { Ok(0) => break, Ok(n) => { hasher.update(&buf[..n]); size += n as u64; } Err(_) => break } }
+                        let digest = hex(&hasher.finalize());
+                        if digest == m.etag && size == m.size { ok += 1; }
+                        else { bad.push(serde_json::json!({"bucket": name, "key": m.key, "version_id": m.version_id,
+                            "expected_etag": m.etag, "actual_etag": digest, "expected_size": m.size, "actual_size": size})); }
+                    }
+                    Err(e) => bad.push(serde_json::json!({"bucket": name, "key": m.key,
+                        "version_id": m.version_id, "error": e.to_string()})),
+                }
+            }
+        }
+        return json(req, 200, serde_json::json!({"checked": checked, "ok": ok, "corrupt": bad}));
+    }
     if seg == ["api", "dedup"] && method == Method::Get {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         let mut logical = 0u64; let mut seen: HashMap<String, u64> = HashMap::new(); let mut objects = 0u64;
