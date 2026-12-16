@@ -90,7 +90,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 
 ### External storage tiers
 41. ✅ Storage backend trait: local FS / external tier, per-bucket placement.
-42. ⬜ Google Drive tier (OAuth, chunked resumable upload, encrypted blobs).
+42. ✅ Google Drive tier (OAuth, chunked resumable upload, encrypted blobs).
 43. ⬜ Dropbox tier (upload sessions, encrypted blobs).
 44. ⬜ Google Photos sink for photo backups only (documented limits).
 45. ⬜ Telegram cold tier: chunked encrypted blobs to private channel, index local.
