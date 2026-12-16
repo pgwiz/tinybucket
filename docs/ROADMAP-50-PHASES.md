@@ -89,7 +89,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 40. ✅ Webhooks/event notifications on put/delete.
 
 ### External storage tiers
-41. ⬜ Storage backend trait: local FS / external tier, per-bucket placement.
+41. ✅ Storage backend trait: local FS / external tier, per-bucket placement.
 42. ⬜ Google Drive tier (OAuth, chunked resumable upload, encrypted blobs).
 43. ⬜ Dropbox tier (upload sessions, encrypted blobs).
 44. ⬜ Google Photos sink for photo backups only (documented limits).

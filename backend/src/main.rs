@@ -90,6 +90,20 @@ struct MultipartMeta {
     created: u64,
 }
 
+/// Phase 41: storage backend abstraction. Local FS is the primary backend;
+/// external tiers (Drive/Dropbox/Telegram, phases 42-45) are blob stores
+/// behind scripts, with TinyBucket keeping the index (meta.tier).
+trait StorageBackend {
+    fn name(&self) -> &'static str;
+    fn bucket_dir(&self, bucket: &str) -> PathBuf;
+}
+struct LocalFs { data_dir: PathBuf }
+impl StorageBackend for LocalFs {
+    fn name(&self) -> &'static str { "local" }
+    fn bucket_dir(&self, bucket: &str) -> PathBuf { self.data_dir.join("buckets").join(bucket) }
+}
+const KNOWN_TIERS: &[&str] = &["local", "drive", "dropbox", "photos", "telegram", "mega"];
+
 struct State {
     cfg: Config,
     keys: Mutex<Vec<AccessKey>>,
@@ -1274,7 +1288,7 @@ fn handle(state: Arc<State>, mut req: Request) {
             return json(req, 200, serde_json::json!({"bucket": bucket, "compression": cfg.compression, "encoding": "gzip"}));
         }
     }
-    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && (seg[3] == "object-lock" || seg[3] == "legal-hold" || seg[3] == "webhook") {
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && (seg[3] == "object-lock" || seg[3] == "legal-hold" || seg[3] == "webhook" || seg[3] == "placement") {
         let bucket = seg[2].clone();
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         if seg[3] == "object-lock" {
@@ -1300,6 +1314,21 @@ fn handle(state: Arc<State>, mut req: Request) {
             }
             let cfg = state.bucket_config(&bucket);
             return json(req, 200, serde_json::json!({"bucket": bucket, "webhook_url": cfg.webhook_url}));
+        }
+        if seg[3] == "placement" {
+            if method == Method::Put {
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let placement = v["placement"].as_str().unwrap_or("local").to_string();
+                if !KNOWN_TIERS.contains(&placement.as_str()) { return err(req, 400, "unknown tier"); }
+                let mut cfg = state.bucket_config(&bucket);
+                cfg.placement = placement;
+                state.save_bucket_config(&bucket, &cfg);
+                return json(req, 200, serde_json::json!({"bucket": bucket, "placement": cfg.placement}));
+            }
+            let cfg = state.bucket_config(&bucket);
+            let placement = if cfg.placement.is_empty() { "local".to_string() } else { cfg.placement };
+            return json(req, 200, serde_json::json!({"bucket": bucket, "placement": placement, "tiers": KNOWN_TIERS}));
         }
         // legal-hold {key, hold}
         let body = read_body(&mut req, 65536).unwrap_or_default();
