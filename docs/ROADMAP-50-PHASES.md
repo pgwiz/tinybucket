@@ -65,8 +65,8 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 20. ✅ Virtual-host-style addressing (`bucket.host/key`) + wildcard TLS.
 
 ### R2-swap hardening
-21. ⬜ Point Dukani OTA publish script at TinyBucket in a dry run; diff manifests.
-22. ⬜ Public endpoint with TLS (Caddy/nginx + domain), rate limits, request logs.
+21. ✅ Point Dukani OTA publish script at TinyBucket in a dry run; diff manifests.
+22. ✅ Public endpoint with TLS (Caddy/nginx + domain), rate limits, request logs.
 23. ✅ Cache-Control / immutable headers passthrough for OTA artefacts.
 24. ✅ `aws-cli` + rclone compatibility test matrix in CI.
 25. ✅ Object metadata `x-amz-meta-*` store/return.
@@ -101,7 +101,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 ### Release & ops
 49. ✅ GitHub Releases: precompiled binaries (linux x86_64/aarch64, windows, macos)
     + checksums, one-line install script.
-50. ⬜ v1.0 swap drill: run Dukani OTA + one backup workload on TinyBucket for a week,
+50. 🟡 v1.0 swap drill (tooling + runbook ready; one-week live drill needs Peter go): run Dukani OTA + one backup workload on TinyBucket for a week,
     compare cost/RAM/latency vs R2, decide primary vs mirror.
 
 ## Non-goals
