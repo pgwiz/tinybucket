@@ -86,7 +86,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 37. ✅ Integrity scrubber: periodic hash verify, report bit-rot.
 38. ✅ Object lock / retention (WORM) for ransomware-resistant backups.
 39. ✅ Replication to a second TinyBucket (VPS → VPS), async, resumable.
-40. ⬜ Webhooks/event notifications on put/delete.
+40. ✅ Webhooks/event notifications on put/delete.
 
 ### External storage tiers
 41. ⬜ Storage backend trait: local FS / external tier, per-bucket placement.
