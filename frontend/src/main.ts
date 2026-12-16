@@ -8,7 +8,7 @@ interface Obj {
   version_id?: string; deduped?: boolean; encoding?: string; stored_size?: number;
   retain_until?: number; legal_hold?: boolean; tier?: string;
 }
-interface AccessKey { id: string; bucket: string; permission: string; created: number; quota_bytes?: number; requests?: number }
+interface AccessKey { id: string; bucket: string; permission: string; created: number; quota_bytes?: number; requests?: number; flagged?: boolean; generation?: number; rotated?: number }
 interface Snapshot { id: string; name: string; created: number; total_bytes: number; objects: number }
 interface AuditEntry { ts: number; method: string; path: string; key_id: string; remote: string }
 
@@ -68,6 +68,12 @@ document.querySelector('#app')!.innerHTML = `
     <button id="connect" class="primary">Connect</button>
   </div>
   <p class="hint">Endpoint + admin key stay in this browser only. Backend is the precompiled Rust binary on your VPS.</p>
+  <div class="row" id="admin-key-row">
+    <span class="meta" id="admin-key-status">Admin key: connect to check flag/generation.</span>
+    <button id="flag-admin-key">Flag admin key</button>
+    <button id="rotate-admin-key" class="danger" disabled>Rotate flagged admin key</button>
+  </div>
+  <p class="hint">Flag a key that was shown or shared; only flagged keys can be rotated. Rotation generates a new secret and kills the old one immediately.</p>
   <div class="stats">
     <div><b id="st-buckets">–</b><span>buckets</span></div>
     <div><b id="st-objects">–</b><span>objects</span></div>
@@ -215,7 +221,7 @@ async function refresh() {
   if (currentBucket && !buckets.some((b) => b.name === currentBucket)) currentBucket = buckets[0]?.name || '';
   renderBuckets();
   await Promise.allSettled([
-    renderObjects(), renderKeys(), renderBucketSettings(), renderSnapshots(),
+    renderObjects(), renderKeys(), renderAdminKeyStatus(), renderBucketSettings(), renderSnapshots(),
     renderUsage(), renderTiers(), renderDedup(), renderAudit(),
   ]);
 }
@@ -342,16 +348,43 @@ async function renderSnapshots() {
   } catch (e) { panelError('#snapshot-list', e); }
 }
 
+async function renderAdminKeyStatus() {
+  try {
+    const st = await api('/api/admin/key-status');
+    $('#admin-key-status').textContent =
+      `Admin key: generation ${st.generation}${st.flagged ? ' · FLAGGED (rotation unlocked)' : ' · not flagged'}${st.rotated ? ` · last rotated ${new Date(st.rotated * 1000).toLocaleString()}` : ''}`;
+    ($('#rotate-admin-key') as HTMLButtonElement).disabled = !st.flagged;
+    ($('#flag-admin-key') as HTMLButtonElement).textContent = st.flagged ? 'Unflag admin key' : 'Flag admin key';
+    ($('#flag-admin-key') as HTMLElement).dataset.flagged = st.flagged ? '1' : '';
+  } catch { /* older backend: leave hint */ }
+}
+
 async function renderKeys() {
   const { keys } = await api<{ keys: AccessKey[] }>('/api/keys');
   $('#key-list').innerHTML = keys.length ? keys.map((k) => `
     <div class="item"><span class="name mono">${esc(k.id)}</span>
-      <span class="meta">${esc(k.bucket)} · ${esc(k.permission)} · ${k.requests || 0} requests${k.quota_bytes ? ` · quota ${fmtBytes(k.quota_bytes)}` : ' · no quota'}</span>
-      <span class="actions"><button data-revoke="${esc(k.id)}" class="danger">Revoke</button></span>
+      <span class="meta">${esc(k.bucket)} · ${esc(k.permission)} · gen ${k.generation || 1}${k.flagged ? ' · FLAGGED' : ''} · ${k.requests || 0} requests${k.quota_bytes ? ` · quota ${fmtBytes(k.quota_bytes)}` : ' · no quota'}</span>
+      <span class="actions">
+        <button data-flag="${esc(k.id)}">${k.flagged ? 'Unflag' : 'Flag'}</button>
+        <button data-rotate="${esc(k.id)}" class="danger" ${k.flagged ? '' : 'disabled title="Only flagged keys can be rotated"'}>Rotate</button>
+        <button data-revoke="${esc(k.id)}" class="danger">Revoke</button>
+      </span>
     </div>`).join('') : '<p class="empty">No access keys yet.</p>';
   document.querySelectorAll('[data-revoke]').forEach((el) => el.addEventListener('click', async () => {
     await api(`/api/keys/${(el as HTMLElement).dataset.revoke}`, { method: 'DELETE' });
     toast('Key revoked'); await Promise.allSettled([renderKeys(), renderUsage()]);
+  }));
+  document.querySelectorAll('[data-flag]').forEach((el) => el.addEventListener('click', async () => {
+    const id = (el as HTMLElement).dataset.flag;
+    const k = keys.find((x) => x.id === id);
+    await api(`/api/keys/${id}/flag`, { method: 'POST', body: JSON.stringify({ flagged: !k?.flagged }) });
+    toast(k?.flagged ? 'Key unflagged' : 'Key flagged — rotation unlocked'); await renderKeys();
+  }));
+  document.querySelectorAll('[data-rotate]').forEach((el) => el.addEventListener('click', async () => {
+    const id = (el as HTMLElement).dataset.rotate;
+    const r = await api(`/api/keys/${id}/rotate`, { method: 'POST' });
+    prompt(`New secret for ${id} (generation ${r.generation}) — shown once, old secret is dead:`, r.secret);
+    await renderKeys();
   }));
 }
 
@@ -617,4 +650,17 @@ anime({ targets: '.drop', translateY: [-4, 4], duration: 1400,
   direction: 'alternate', loop: true, easing: 'easeInOutSine' });
 anime({ targets: '.bucket-svg', rotate: [-2, 2], duration: 2200,
   direction: 'alternate', loop: true, easing: 'easeInOutSine' });
+$('#flag-admin-key').addEventListener('click', async () => {
+  const flagged = ($('#flag-admin-key') as HTMLElement).dataset.flagged === '1';
+  await api('/api/admin/flag-key', { method: 'POST', body: JSON.stringify({ flagged: !flagged }) });
+  toast(flagged ? 'Admin key unflagged' : 'Admin key flagged — rotation unlocked');
+  await renderAdminKeyStatus();
+});
+$('#rotate-admin-key').addEventListener('click', async () => {
+  const r = await api('/api/admin/rotate-key', { method: 'POST' });
+  store.admin = r.admin_key;
+  ($('#admin') as HTMLInputElement).value = r.admin_key;
+  prompt(`New admin key (generation ${r.generation}) — shown once, old key is dead. It is saved in this browser:`, r.admin_key);
+  await renderAdminKeyStatus();
+});
 if (store.endpoint && store.admin) $('#connect').dispatchEvent(new Event('click'));

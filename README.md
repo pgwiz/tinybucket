@@ -87,6 +87,11 @@ DELETE /api/buckets/:name?force=1         (admin)
 GET|PUT  /api/buckets/:name/versioning    {enabled, public_read}
 GET    /api/buckets/:name/versions?prefix=
 GET|POST /api/keys                        (admin)  DELETE /api/keys/:id
+POST   /api/keys/:id/flag                 (admin)  {flagged} — mark shown/shared
+POST   /api/keys/:id/rotate               (admin)  flagged keys only, new secret gen+1
+GET    /api/admin/key-status              (admin)  flagged/generation, no secret
+POST   /api/admin/flag-key                (admin)  {flagged}
+POST   /api/admin/rotate-key              (admin)  flagged admin key only, new key gen+1
 POST   /api/presign                       {method,bucket,key,expires_in}
 PUT|GET|HEAD|DELETE /api/buckets/:b/objects/<key>?versionId=
 GET    /api/buckets/:b/objects?prefix=

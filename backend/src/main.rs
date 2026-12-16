@@ -38,6 +38,26 @@ struct AccessKey {
     created: u64,
     #[serde(default)] quota_bytes: u64,
     #[serde(default)] requests: u64,
+    /// Flagged = shown/shared/exposed. Only flagged keys may be rotated.
+    #[serde(default)] flagged: bool,
+    #[serde(default = "default_generation")] generation: u64,
+    #[serde(default)] rotated: u64,
+}
+fn default_generation() -> u64 { 1 }
+
+/// Admin key state persisted in DATA_DIR/admin-key.json (0600).
+/// `key` empty means the env ADMIN_KEY is in use; rotation writes an
+/// override here so the env file never needs editing. Only a flagged
+/// admin key (e.g. one shown in chat) may be rotated.
+#[derive(Serialize, Deserialize, Clone)]
+struct AdminKeyState {
+    #[serde(default)] key: String,
+    #[serde(default)] flagged: bool,
+    #[serde(default = "default_generation")] generation: u64,
+    #[serde(default)] rotated: u64,
+}
+impl Default for AdminKeyState {
+    fn default() -> Self { Self { key: String::new(), flagged: false, generation: 1, rotated: 0 } }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -107,6 +127,7 @@ const KNOWN_TIERS: &[&str] = &["local", "drive", "dropbox", "photos", "telegram"
 struct State {
     cfg: Config,
     keys: Mutex<Vec<AccessKey>>,
+    admin: Mutex<AdminKeyState>,
     started: u64,
 }
 
@@ -209,6 +230,22 @@ impl State {
         out.sort_by(|a, b| a.key.cmp(&b.key));
         out
     }
+    fn admin_key(&self) -> String {
+        let a = self.admin.lock().unwrap();
+        if a.key.is_empty() { self.cfg.admin_key.clone() } else { a.key.clone() }
+    }
+    fn save_admin(&self) {
+        let a = self.admin.lock().unwrap();
+        if let Ok(s) = serde_json::to_string_pretty(&*a) {
+            let path = self.cfg.data_dir.join("admin-key.json");
+            let _ = fs::write(&path, s);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
     fn sign(&self, method: &str, bucket: &str, key: &str, expires: u64) -> String {
         let mut mac = HmacSha256::new_from_slice(&self.cfg.signing_secret).unwrap();
         mac.update(format!("{}\n{}\n{}\n{}", method, bucket, key, expires).as_bytes());
@@ -291,11 +328,12 @@ impl Perm {
 fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
     let bearer = header(req, "Authorization")
         .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.to_string()));
+    let admin_key = state.admin_key();
     if let Some(tok) = &bearer {
-        if !state.cfg.admin_key.is_empty() && tok == &state.cfg.admin_key { return Perm::Admin; }
+        if !admin_key.is_empty() && tok == &admin_key { return Perm::Admin; }
     }
     if let Some(k) = header(req, "X-Admin-Key") {
-        if !state.cfg.admin_key.is_empty() && k == state.cfg.admin_key { return Perm::Admin; }
+        if !admin_key.is_empty() && k == admin_key { return Perm::Admin; }
     }
     let (id, secret) = match (header(req, "X-Access-Key-Id"), header(req, "X-Access-Key-Secret")) {
         (Some(i), Some(s)) => (Some(i), Some(s)),
@@ -522,7 +560,7 @@ fn sigv4_auth(state: &State, req: &Request, method_str: &str, path_raw: &str,
     if cred_parts.len() != 5 { return Perm::None; }
     let (access_id, date, region) = (cred_parts[0], cred_parts[1], cred_parts[2]);
     let (secret, perm) = if access_id == "admin" {
-        (state.cfg.admin_key.clone(), Perm::Admin)
+        (state.admin_key(), Perm::Admin)
     } else {
         let keys = state.keys.lock().unwrap();
         match keys.iter().find(|k| k.id == access_id) {
@@ -1551,7 +1589,7 @@ fn handle(state: Arc<State>, mut req: Request) {
             Method::Get => {
                 let keys = state.keys.lock().unwrap();
                 let list: Vec<_> = keys.iter().map(|k| serde_json::json!({
-                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created, "quota_bytes": k.quota_bytes, "requests": k.requests
+                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created, "quota_bytes": k.quota_bytes, "requests": k.requests, "flagged": k.flagged, "generation": k.generation.max(1), "rotated": k.rotated
                 })).collect();
                 return json(req, 200, serde_json::json!({"keys": list}));
             }
@@ -1570,11 +1608,11 @@ fn handle(state: Arc<State>, mut req: Request) {
                 let secret = random_hex(24);
                 state.keys.lock().unwrap().push(AccessKey {
                     id: id.clone(), secret_hash: sha256_hex(secret.as_bytes()), secret: secret.clone(),
-                    bucket: bucket.clone(), permission: permission.clone(), created: now(), quota_bytes: v["quota_bytes"].as_u64().unwrap_or(0), requests: 0,
+                    bucket: bucket.clone(), permission: permission.clone(), created: now(), quota_bytes: v["quota_bytes"].as_u64().unwrap_or(0), requests: 0, flagged: false, generation: 1, rotated: 0,
                 });
                 state.save_keys();
                 return json(req, 201, serde_json::json!({
-                    "id": id, "secret": secret, "bucket": bucket, "permission": permission,
+                    "id": id, "secret": secret, "bucket": bucket, "permission": permission, "flagged": false, "generation": 1,
                     "note": "secret shown once"
                 }));
             }
@@ -1586,6 +1624,103 @@ fn handle(state: Arc<State>, mut req: Request) {
         state.keys.lock().unwrap().retain(|k| k.id != seg[2]);
         state.save_keys();
         return json(req, 200, serde_json::json!({"deleted": seg[2]}));
+    }
+    // Flagged-key rotation: only keys flagged as shown/shared/exposed
+    // may be rotated. Rotation generates a new secret (generation + 1),
+    // invalidates the old one immediately, and clears the flag.
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "keys" && seg[3] == "flag" && method == Method::Post {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let flagged = v["flagged"].as_bool().unwrap_or(true);
+        let found = {
+            let mut keys = state.keys.lock().unwrap();
+            match keys.iter_mut().find(|k| k.id == seg[2]) {
+                Some(k) => { k.flagged = flagged; Some((k.flagged, k.generation.max(1))) }
+                None => None,
+            }
+        };
+        match found {
+            Some((flagged, generation)) => {
+                state.save_keys();
+                return json(req, 200, serde_json::json!({"id": seg[2], "flagged": flagged, "generation": generation}));
+            }
+            None => return err(req, 404, "key not found"),
+        }
+    }
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "keys" && seg[3] == "rotate" && method == Method::Post {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let rotated = {
+            let mut keys = state.keys.lock().unwrap();
+            match keys.iter_mut().find(|k| k.id == seg[2]) {
+                Some(k) if k.flagged => {
+                    let secret = random_hex(24);
+                    k.secret_hash = sha256_hex(secret.as_bytes());
+                    k.secret = secret.clone();
+                    k.generation = k.generation.max(1) + 1;
+                    k.flagged = false;
+                    k.rotated = now();
+                    Some((secret, k.generation))
+                }
+                Some(_) => None,
+                None => return err(req, 404, "key not found"),
+            }
+        };
+        match rotated {
+            Some((secret, generation)) => {
+                state.save_keys();
+                return json(req, 200, serde_json::json!({
+                    "id": seg[2], "secret": secret, "generation": generation, "flagged": false,
+                    "note": "secret shown once; old secret invalid now"
+                }));
+            }
+            None => return err(req, 409, "key is not flagged; only flagged keys can be rotated"),
+        }
+    }
+    // Admin key flag/rotation (same flagged-only rule).
+    if seg == ["api", "admin", "key-status"] && method == Method::Get {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let a = state.admin.lock().unwrap();
+        return json(req, 200, serde_json::json!({
+            "flagged": a.flagged, "generation": a.generation.max(1), "rotated": a.rotated,
+            "source": if a.key.is_empty() { "env" } else { "rotated" }
+        }));
+    }
+    if seg == ["api", "admin", "flag-key"] && method == Method::Post {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let flagged = v["flagged"].as_bool().unwrap_or(true);
+        let (flagged, generation) = {
+            let mut a = state.admin.lock().unwrap();
+            a.flagged = flagged;
+            (a.flagged, a.generation.max(1))
+        };
+        state.save_admin();
+        return json(req, 200, serde_json::json!({"flagged": flagged, "generation": generation}));
+    }
+    if seg == ["api", "admin", "rotate-key"] && method == Method::Post {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let rotated = {
+            let mut a = state.admin.lock().unwrap();
+            if a.flagged {
+                a.key = format!("tb_admin_{}", random_hex(24));
+                a.generation = a.generation.max(1) + 1;
+                a.flagged = false;
+                a.rotated = now();
+                Some((a.key.clone(), a.generation))
+            } else { None }
+        };
+        match rotated {
+            Some((key, generation)) => {
+                state.save_admin();
+                return json(req, 200, serde_json::json!({
+                    "admin_key": key, "generation": generation, "flagged": false,
+                    "note": "admin key shown once; old admin key invalid now"
+                }));
+            }
+            None => return err(req, 409, "admin key is not flagged; only a flagged admin key can be rotated"),
+        }
     }
 
     // Presign
@@ -1872,12 +2007,15 @@ fn load_config() -> Config {
 
 fn main() {
     let cfg = load_config();
-    if cfg.admin_key.is_empty() {
+    if cfg.admin_key.is_empty()
+        && !cfg.data_dir.join("admin-key.json").exists() {
         eprintln!("WARNING: ADMIN_KEY not set — admin endpoints disabled");
     }
     let keys: Vec<AccessKey> = fs::read_to_string(cfg.data_dir.join("keys.json")).ok()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let state = Arc::new(State { cfg: cfg.clone(), keys: Mutex::new(keys), started: now() });
+    let admin: AdminKeyState = fs::read_to_string(cfg.data_dir.join("admin-key.json")).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let state = Arc::new(State { cfg: cfg.clone(), keys: Mutex::new(keys), admin: Mutex::new(admin), started: now() });
     let server = Server::http(&cfg.addr).expect("bind failed");
     println!("tinybucket {} listening on {} data={}", VERSION, cfg.addr, cfg.data_dir.display());
     let server = Arc::new(server);
@@ -1924,6 +2062,17 @@ mod tests {
         assert_eq!(vhost_bucket("backups.bucket.pgwiz.cloud", "bucket.pgwiz.cloud").as_deref(), Some("backups"));
         assert_eq!(vhost_bucket("bucket.pgwiz.cloud", "bucket.pgwiz.cloud"), None);
         assert_eq!(vhost_bucket("a.b.bucket.pgwiz.cloud:443", "bucket.pgwiz.cloud"), None);
+    }
+    #[test]
+    fn flagged_rotation_defaults() {
+        // Old keys.json rows (no flagged/generation) load unflagged, gen 1:
+        // rotation stays blocked until a key is explicitly flagged.
+        let k: AccessKey = serde_json::from_str(
+            r#"{"id":"tb_x","secret_hash":"h","bucket":"b","permission":"read","created":1}"#).unwrap();
+        assert!(!k.flagged);
+        assert_eq!(k.generation, 1);
+        let a = AdminKeyState::default();
+        assert!(!a.flagged && a.generation == 1 && a.key.is_empty());
     }
     #[test]
     fn hash_known() {
