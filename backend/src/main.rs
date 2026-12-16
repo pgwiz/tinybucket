@@ -66,6 +66,7 @@ struct BucketConfig {
     #[serde(default)] public_read: bool,
     #[serde(default)] lifecycle_expire_days: u64,
     #[serde(default)] abort_multipart_days: u64,
+    #[serde(default)] public_prefixes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -500,6 +501,10 @@ fn parse_amz_date(s: &str) -> Option<u64> {
     Some((days as u64) * 86400 + hh * 3600 + mm * 60 + ss)
 }
 
+fn public_allowed(state: &State, bucket: &str, key: &str) -> bool {
+    let cfg = state.bucket_config(bucket);
+    cfg.public_read || cfg.public_prefixes.iter().any(|p| key.starts_with(p.as_str()))
+}
 fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
              query: HashMap<String, String>, path_raw: String) {
     let method = req.method().clone();
@@ -610,7 +615,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             }
             Method::Get => {
                 // ListObjects V1/V2
-                if !perm.can_read() && !state.bucket_config(&bucket).public_read {
+                if !perm.can_read() && !public_allowed(&state, &bucket, &key) {
                     return s3_error(req, 403, "AccessDenied", "read required");
                 }
                 if !state.bucket_dir(&bucket).is_dir() {
@@ -843,7 +848,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             }
         }
         Method::Get | Method::Head => {
-            if !perm.can_read() && !state.bucket_config(&bucket).public_read {
+            if !perm.can_read() && !public_allowed(&state, &bucket, &key) {
                 return s3_error(req, 403, "AccessDenied", "read required");
             }
             let version = query.get("versionId").map(|v| v.as_str());
@@ -1056,6 +1061,23 @@ fn handle(state: Arc<State>, mut req: Request) {
         return json(req, 200, serde_json::json!({"bucket": bucket, "versions": state.all_versions(&bucket, &prefix)}));
     }
 
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "policy" {
+        let bucket = seg[2].clone();
+        if method == Method::Put {
+            if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+            let body = read_body(&mut req, 65536).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut cfg = state.bucket_config(&bucket);
+            cfg.public_prefixes = v["public_prefixes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            if let Some(b) = v["public_read"].as_bool() { cfg.public_read = b; }
+            state.save_bucket_config(&bucket, &cfg);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "public_read": cfg.public_read, "public_prefixes": cfg.public_prefixes}));
+        }
+        if method == Method::Get {
+            let cfg = state.bucket_config(&bucket);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "public_read": cfg.public_read, "public_prefixes": cfg.public_prefixes, "deny_by_default": true}));
+        }
+    }
     if seg == ["api", "admin", "lifecycle", "run"] && method == Method::Post {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         let mut expired = 0u64; let mut aborted = 0u64;
