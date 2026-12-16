@@ -64,6 +64,8 @@ fn default_version() -> String { "null".to_string() }
 struct BucketConfig {
     #[serde(default)] versioning: bool,
     #[serde(default)] public_read: bool,
+    #[serde(default)] lifecycle_expire_days: u64,
+    #[serde(default)] abort_multipart_days: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -1054,6 +1056,60 @@ fn handle(state: Arc<State>, mut req: Request) {
         return json(req, 200, serde_json::json!({"bucket": bucket, "versions": state.all_versions(&bucket, &prefix)}));
     }
 
+    if seg == ["api", "admin", "lifecycle", "run"] && method == Method::Post {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let mut expired = 0u64; let mut aborted = 0u64;
+        if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let cfg = state.bucket_config(&name);
+                if cfg.lifecycle_expire_days > 0 {
+                    let cutoff = now().saturating_sub(cfg.lifecycle_expire_days * 86400);
+                    let versions = state.all_versions(&name, "");
+                    let mut latest: HashMap<String, u64> = HashMap::new();
+                    for v in &versions { let x = latest.entry(v.key.clone()).or_insert(0); if v.seq > *x { *x = v.seq; } }
+                    for v in versions {
+                        if v.modified < cutoff && latest.get(&v.key) != Some(&v.seq) {
+                            let (d, mp) = state.object_paths(&name, &v.key, &v.version_id);
+                            let _ = fs::remove_file(d); let _ = fs::remove_file(mp); expired += 1;
+                        }
+                    }
+                }
+                if cfg.abort_multipart_days > 0 {
+                    let cutoff = now().saturating_sub(cfg.abort_multipart_days * 86400);
+                    if let Ok(mrd) = fs::read_dir(state.cfg.data_dir.join("multipart")) {
+                        for me in mrd.flatten() {
+                            if let Ok(txt) = fs::read_to_string(me.path().join("meta.json")) {
+                                if let Ok(m) = serde_json::from_str::<MultipartMeta>(&txt) {
+                                    if m.bucket == name && m.created < cutoff {
+                                        let _ = fs::remove_dir_all(me.path()); aborted += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return json(req, 200, serde_json::json!({"expired_versions": expired, "aborted_multipart": aborted}));
+    }
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "lifecycle" {
+        let bucket = seg[2].clone();
+        if method == Method::Put {
+            if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+            let body = read_body(&mut req, 65536).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut cfg = state.bucket_config(&bucket);
+            cfg.lifecycle_expire_days = v["expire_days"].as_u64().unwrap_or(0);
+            cfg.abort_multipart_days = v["abort_multipart_days"].as_u64().unwrap_or(0);
+            state.save_bucket_config(&bucket, &cfg);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "expire_days": cfg.lifecycle_expire_days, "abort_multipart_days": cfg.abort_multipart_days}));
+        }
+        if method == Method::Get {
+            let cfg = state.bucket_config(&bucket);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "expire_days": cfg.lifecycle_expire_days, "abort_multipart_days": cfg.abort_multipart_days}));
+        }
+    }
     // Access keys admin
     if seg == ["api", "keys"] {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
