@@ -78,7 +78,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 
 ### Backup-app features
 31. ✅ Client-side encryption option (age/XChaCha) before upload, key never on server.
-32. ⬜ Snapshot manifests: named backup sets, restore point listing.
+32. ✅ Snapshot manifests: named backup sets, restore point listing.
 33. ⬜ Deduplication by content hash across buckets.
 34. ⬜ Compression option (zstd) per bucket.
 35. ⬜ Scheduled backup agent (folders/DB dumps → bucket, retention keep-N).
