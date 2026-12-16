@@ -51,6 +51,8 @@ struct ObjectMeta {
     seq: u64,
     #[serde(default)]
     delete_marker: bool,
+    #[serde(default)]
+    cache_control: String,
 }
 fn default_version() -> String { "null".to_string() }
 
@@ -293,6 +295,9 @@ fn presigned_ok(state: &State, method: &str, bucket: &str, key: &str, q: &HashMa
 
 // ---------- Object IO ----------
 fn store_stream<R: Read>(state: &State, bucket: &str, key: &str, content_type: &str, reader: &mut R) -> io::Result<ObjectMeta> {
+    store_stream_cc(state, bucket, key, content_type, "", reader)
+}
+fn store_stream_cc<R: Read>(state: &State, bucket: &str, key: &str, content_type: &str, cache_control: &str, reader: &mut R) -> io::Result<ObjectMeta> {
     let versioning = state.bucket_config(bucket).versioning;
     let version_id = if versioning { random_hex(12) } else { "null".to_string() };
     let (data_path, meta_path) = state.object_paths(bucket, key, &version_id);
@@ -317,7 +322,7 @@ fn store_stream<R: Read>(state: &State, bucket: &str, key: &str, content_type: &
     let meta = ObjectMeta {
         key: key.to_string(), size, etag: hex(&hasher.finalize()),
         content_type: content_type.to_string(), modified: now(),
-        version_id, seq, delete_marker: false,
+        version_id, seq, delete_marker: false, cache_control: cache_control.to_string(),
     };
     fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
     Ok(meta)
@@ -774,7 +779,8 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.as_reader().read(buf) }
             }
             let mut reader = ReqReader(&mut req);
-            match store_stream(&state, &bucket, &key, &ct, &mut reader) {
+            let cc = header(&req, "Cache-Control").unwrap_or_default();
+            match store_stream_cc(&state, &bucket, &key, &ct, &cc, &mut reader) {
                 Ok(m) => {
                     let mut resp = Response::empty(StatusCode(200));
                     for h in cors_headers(&req) { resp.add_header(h); }
@@ -816,6 +822,11 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             resp.add_header(Header::from_bytes(&b"ETag"[..], format!("\"{}\"", meta.etag).as_bytes()).unwrap());
             resp.add_header(Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap());
             resp.add_header(Header::from_bytes(&b"x-amz-version-id"[..], meta.version_id.as_bytes()).unwrap());
+            if !meta.cache_control.is_empty() {
+                resp.add_header(Header::from_bytes(&b"Cache-Control"[..], meta.cache_control.as_bytes()).unwrap());
+            } else if state.bucket_config(&bucket).public_read {
+                resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=300"[..]).unwrap());
+            }
             resp.add_header(Header::from_bytes(&b"Last-Modified"[..], iso8601(meta.modified).as_bytes()).unwrap());
             resp.add_header(Header::from_bytes(&b"Content-Length"[..], len.to_string().as_bytes()).unwrap());
             if status == 206 {
@@ -836,7 +847,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                 let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                     content_type: String::new(), modified: now(), version_id,
-                    seq, delete_marker: true };
+                    seq, delete_marker: true, cache_control: String::new() };
                 let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
             } else if let Some(m) = state.latest_meta(&bucket, &key, None) {
                 let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
@@ -1236,6 +1247,11 @@ fn handle(state: Arc<State>, mut req: Request) {
                 resp.add_header(Header::from_bytes(&b"ETag"[..], format!("\"{}\"", meta.etag).as_bytes()).unwrap());
                 resp.add_header(Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap());
                 resp.add_header(Header::from_bytes(&b"x-amz-version-id"[..], meta.version_id.as_bytes()).unwrap());
+            if !meta.cache_control.is_empty() {
+                resp.add_header(Header::from_bytes(&b"Cache-Control"[..], meta.cache_control.as_bytes()).unwrap());
+            } else if state.bucket_config(&bucket).public_read {
+                resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=300"[..]).unwrap());
+            }
                 if status == 206 {
                     resp.add_header(Header::from_bytes(&b"Content-Range"[..],
                         format!("bytes {}-{}/{}", start, end, meta.size).as_bytes()).unwrap());
@@ -1260,7 +1276,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                     let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                         content_type: String::new(), modified: now(), version_id: version_id.clone(),
-                        seq, delete_marker: true };
+                        seq, delete_marker: true, cache_control: String::new() };
                     let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
                     return json(req, 200, serde_json::json!({"deleted": key, "delete_marker": true, "version_id": version_id}));
                 }

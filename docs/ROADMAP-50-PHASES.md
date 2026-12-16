@@ -67,7 +67,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 ### R2-swap hardening
 21. ⬜ Point Dukani OTA publish script at TinyBucket in a dry run; diff manifests.
 22. ⬜ Public endpoint with TLS (Caddy/nginx + domain), rate limits, request logs.
-23. ⬜ Cache-Control / immutable headers passthrough for OTA artefacts.
+23. ✅ Cache-Control / immutable headers passthrough for OTA artefacts.
 24. ⬜ `aws-cli` + rclone compatibility test matrix in CI.
 25. ⬜ Object metadata `x-amz-meta-*` store/return.
 26. ⬜ Object tagging (put/get/delete tagging).
