@@ -59,6 +59,12 @@ struct ObjectMeta {
     metadata: HashMap<String, String>,
     #[serde(default)]
     tags: HashMap<String, String>,
+    #[serde(default)] deduped: bool,
+    #[serde(default)] encoding: String,
+    #[serde(default)] stored_size: u64,
+    #[serde(default)] retain_until: u64,
+    #[serde(default)] legal_hold: bool,
+    #[serde(default)] tier: String,
 }
 fn default_version() -> String { "null".to_string() }
 
@@ -329,12 +335,32 @@ fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_ty
         }
         f.sync_all()?;
     }
-    fs::rename(&tmp, &data_path)?;
+    let etag = hex(&hasher.finalize());
+    // Phase 33: dedup by content hash across buckets via hardlink.
+    let mut deduped = false;
+    if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+        for e in rd.flatten() {
+            let bname = e.file_name().to_string_lossy().into_owned();
+            for m in state.all_versions(&bname, "") {
+                if m.etag == etag && !m.delete_marker {
+                    let (existing, _) = state.object_paths(&bname, &m.key, &m.version_id);
+                    if existing != data_path && existing.exists() {
+                        let _ = fs::remove_file(&data_path);
+                        if fs::hard_link(&existing, &data_path).is_ok() { deduped = true; }
+                        break;
+                    }
+                }
+            }
+            if deduped { break; }
+        }
+    }
+    if deduped { let _ = fs::remove_file(&tmp); } else { fs::rename(&tmp, &data_path)?; }
     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     let meta = ObjectMeta {
-        key: key.to_string(), size, etag: hex(&hasher.finalize()),
+        key: key.to_string(), size, etag,
         content_type: content_type.to_string(), modified: now(),
         version_id, seq, delete_marker: false, cache_control: cache_control.to_string(), metadata, tags: HashMap::new(),
+        deduped, encoding: String::new(), stored_size: size, retain_until: 0, legal_hold: false, tier: String::new(),
     };
     fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
     Ok(meta)
@@ -931,7 +957,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                 let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                     content_type: String::new(), modified: now(), version_id,
-                    seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new(), tags: HashMap::new() };
+                    seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new(), tags: HashMap::new(), deduped: false, encoding: String::new(), stored_size: 0, retain_until: 0, legal_hold: false, tier: String::new() };
                 let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
             } else if let Some(m) = state.latest_meta(&bucket, &key, None) {
                 let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
@@ -1188,6 +1214,22 @@ fn handle(state: Arc<State>, mut req: Request) {
             }
             _ => return err(req, 405, "method not allowed"),
         }
+    }
+    if seg == ["api", "dedup"] && method == Method::Get {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let mut logical = 0u64; let mut seen: HashMap<String, u64> = HashMap::new(); let mut objects = 0u64;
+        if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                for o in state.list_objects(&name, "") {
+                    objects += 1; logical += o.size;
+                    seen.entry(o.etag.clone()).or_insert(o.size);
+                }
+            }
+        }
+        let unique: u64 = seen.values().sum();
+        return json(req, 200, serde_json::json!({"objects": objects, "logical_bytes": logical,
+            "unique_bytes": unique, "saved_bytes": logical.saturating_sub(unique)}));
     }
     if seg == ["api", "audit"] && method == Method::Get {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
@@ -1543,7 +1585,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                     let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                         content_type: String::new(), modified: now(), version_id: version_id.clone(),
-                        seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new(), tags: HashMap::new() };
+                        seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new(), tags: HashMap::new(), deduped: false, encoding: String::new(), stored_size: 0, retain_until: 0, legal_hold: false, tier: String::new() };
                     let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
                     return json(req, 200, serde_json::json!({"deleted": key, "delete_marker": true, "version_id": version_id}));
                 }
