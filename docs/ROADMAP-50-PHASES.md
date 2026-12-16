@@ -96,7 +96,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 45. ✅ Telegram cold tier: chunked encrypted blobs to private channel, index local.
 46. ✅ MEGA research spike: supported API/ToS verdict before any code.
 47. ✅ Tiering policy: hot local → warm Drive/Dropbox → cold Telegram, lifecycle-driven.
-48. ⬜ Restore-from-tier drill + tier health checks in dashboard.
+48. ✅ Restore-from-tier drill + tier health checks in dashboard.
 
 ### Release & ops
 49. ⬜ GitHub Releases: precompiled binaries (linux x86_64/aarch64, windows, macos)

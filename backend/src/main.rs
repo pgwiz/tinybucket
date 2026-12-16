@@ -1424,6 +1424,32 @@ fn handle(state: Arc<State>, mut req: Request) {
         }
         return json(req, 200, serde_json::json!({"checked": checked, "ok": ok, "corrupt": bad}));
     }
+    if seg == ["api", "tiers", "health"] && method == Method::Get {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let mut per_tier: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut buckets_out = Vec::new();
+        if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let cfg = state.bucket_config(&name);
+                let objs = state.list_objects(&name, "");
+                for o in &objs {
+                    let t = if o.tier.is_empty() { "local".to_string() } else { o.tier.clone() };
+                    let entry = per_tier.entry(t).or_insert((0, 0));
+                    entry.0 += 1; entry.1 += o.size;
+                }
+                buckets_out.push(serde_json::json!({"bucket": name,
+                    "placement": if cfg.placement.is_empty() { "local".to_string() } else { cfg.placement },
+                    "tier_policy": cfg.tier_policy, "objects": objs.len()}));
+            }
+        }
+        let tiers: Vec<_> = KNOWN_TIERS.iter().map(|t| {
+            let (n, b) = per_tier.get(*t).cloned().unwrap_or((0, 0));
+            serde_json::json!({"tier": t, "objects": n, "bytes": b,
+                "credentials": "client-side env (scripts/tier-*.py), not stored on server"})
+        }).collect();
+        return json(req, 200, serde_json::json!({"tiers": tiers, "buckets": buckets_out}));
+    }
     if seg == ["api", "dedup"] && method == Method::Get {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         let mut logical = 0u64; let mut seen: HashMap<String, u64> = HashMap::new(); let mut objects = 0u64;
