@@ -99,7 +99,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 48. ✅ Restore-from-tier drill + tier health checks in dashboard.
 
 ### Release & ops
-49. ⬜ GitHub Releases: precompiled binaries (linux x86_64/aarch64, windows, macos)
+49. ✅ GitHub Releases: precompiled binaries (linux x86_64/aarch64, windows, macos)
     + checksums, one-line install script.
 50. ⬜ v1.0 swap drill: run Dukani OTA + one backup workload on TinyBucket for a week,
     compare cost/RAM/latency vs R2, decide primary vs mirror.
