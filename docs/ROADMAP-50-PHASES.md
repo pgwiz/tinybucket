@@ -70,7 +70,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 23. ✅ Cache-Control / immutable headers passthrough for OTA artefacts.
 24. ⬜ `aws-cli` + rclone compatibility test matrix in CI.
 25. ✅ Object metadata `x-amz-meta-*` store/return.
-26. ⬜ Object tagging (put/get/delete tagging).
+26. ✅ Object tagging (put/get/delete tagging).
 27. ⬜ Lifecycle rules: expire old versions, abort stale multipart, transition tier.
 28. ⬜ Bucket policies (JSON, deny-by-default, public prefix rules).
 29. ⬜ Per-key quotas + usage accounting (bytes, requests).

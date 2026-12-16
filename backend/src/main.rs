@@ -55,6 +55,8 @@ struct ObjectMeta {
     cache_control: String,
     #[serde(default)]
     metadata: HashMap<String, String>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 fn default_version() -> String { "null".to_string() }
 
@@ -327,7 +329,7 @@ fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_ty
     let meta = ObjectMeta {
         key: key.to_string(), size, etag: hex(&hasher.finalize()),
         content_type: content_type.to_string(), modified: now(),
-        version_id, seq, delete_marker: false, cache_control: cache_control.to_string(), metadata,
+        version_id, seq, delete_marker: false, cache_control: cache_control.to_string(), metadata, tags: HashMap::new(),
     };
     fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
     Ok(meta)
@@ -752,6 +754,43 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
         return s3_error(req, 405, "MethodNotAllowed", "method not allowed");
     }
 
+    if query.contains_key("tagging") {
+        let Some(mut meta) = state.latest_meta(&bucket, &key, None) else {
+            return s3_error(req, 404, "NoSuchKey", "object not found");
+        };
+        match method {
+            Method::Get => {
+                if !perm.can_read() { return s3_error(req, 403, "AccessDenied", "read required"); }
+                let tags: String = meta.tags.iter().map(|(k,v)| format!("<Tag><Key>{}</Key><Value>{}</Value></Tag>", xml_escape(k), xml_escape(v))).collect();
+                return xml_resp(req, 200, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>{}</TagSet></Tagging>", tags));
+            }
+            Method::Put => {
+                if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+                let body = String::from_utf8_lossy(&read_body(&mut req, 65536).unwrap_or_default()).into_owned();
+                meta.tags.clear();
+                for chunk in body.split("<Tag>").skip(1) {
+                    let k = chunk.split("<Key>").nth(1).and_then(|x| x.split("</Key>").next()).unwrap_or("");
+                    let v = chunk.split("<Value>").nth(1).and_then(|x| x.split("</Value>").next()).unwrap_or("");
+                    if !k.is_empty() { meta.tags.insert(xml_unescape(k), xml_unescape(v)); }
+                }
+                let (_d, mp) = state.object_paths(&bucket, &key, &meta.version_id);
+                let _ = fs::write(&mp, serde_json::to_string(&meta).unwrap());
+                let mut resp = Response::empty(StatusCode(200));
+                for h in cors_headers(&req) { resp.add_header(h); }
+                let _ = req.respond(resp); return;
+            }
+            Method::Delete => {
+                if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+                meta.tags.clear();
+                let (_d, mp) = state.object_paths(&bucket, &key, &meta.version_id);
+                let _ = fs::write(&mp, serde_json::to_string(&meta).unwrap());
+                let mut resp = Response::empty(StatusCode(204));
+                for h in cors_headers(&req) { resp.add_header(h); }
+                let _ = req.respond(resp); return;
+            }
+            _ => return s3_error(req, 405, "MethodNotAllowed", "method not allowed"),
+        }
+    }
     match method {
         Method::Put => {
             if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
@@ -860,7 +899,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                 let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                     content_type: String::new(), modified: now(), version_id,
-                    seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new() };
+                    seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new(), tags: HashMap::new() };
                 let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
             } else if let Some(m) = state.latest_meta(&bucket, &key, None) {
                 let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
@@ -1289,7 +1328,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
                     let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
                         content_type: String::new(), modified: now(), version_id: version_id.clone(),
-                        seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new() };
+                        seq, delete_marker: true, cache_control: String::new(), metadata: HashMap::new(), tags: HashMap::new() };
                     let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
                     return json(req, 200, serde_json::json!({"deleted": key, "delete_marker": true, "version_id": version_id}));
                 }
