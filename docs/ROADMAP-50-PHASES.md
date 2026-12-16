@@ -74,7 +74,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 27. ✅ Lifecycle rules: expire old versions, abort stale multipart, transition tier.
 28. ✅ Bucket policies (JSON, deny-by-default, public prefix rules).
 29. ✅ Per-key quotas + usage accounting (bytes, requests).
-30. ⬜ Audit log (who/what/when) with rotation.
+30. ✅ Audit log (who/what/when) with rotation.
 
 ### Backup-app features
 31. ⬜ Client-side encryption option (age/XChaCha) before upload, key never on server.
