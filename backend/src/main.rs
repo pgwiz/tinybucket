@@ -1288,7 +1288,7 @@ fn handle(state: Arc<State>, mut req: Request) {
             return json(req, 200, serde_json::json!({"bucket": bucket, "compression": cfg.compression, "encoding": "gzip"}));
         }
     }
-    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && (seg[3] == "object-lock" || seg[3] == "legal-hold" || seg[3] == "webhook" || seg[3] == "placement") {
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && (seg[3] == "object-lock" || seg[3] == "legal-hold" || seg[3] == "webhook" || seg[3] == "placement" || seg[3] == "tiering") {
         let bucket = seg[2].clone();
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         if seg[3] == "object-lock" {
@@ -1330,6 +1330,36 @@ fn handle(state: Arc<State>, mut req: Request) {
             let placement = if cfg.placement.is_empty() { "local".to_string() } else { cfg.placement };
             return json(req, 200, serde_json::json!({"bucket": bucket, "placement": placement, "tiers": KNOWN_TIERS}));
         }
+        if seg[3] == "tiering" {
+            // Policy format: "warm:30:drive,cold:90:telegram" (age days -> tier)
+            if method == Method::Put {
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut cfg = state.bucket_config(&bucket);
+                cfg.tier_policy = v["policy"].as_str().unwrap_or("").to_string();
+                state.save_bucket_config(&bucket, &cfg);
+                return json(req, 200, serde_json::json!({"bucket": bucket, "policy": cfg.tier_policy}));
+            }
+            let cfg = state.bucket_config(&bucket);
+            let mut candidates = Vec::new();
+            for rule in cfg.tier_policy.split(',').filter(|r| !r.is_empty()) {
+                let parts: Vec<&str> = rule.split(':').collect();
+                if parts.len() != 3 { continue; }
+                let days: u64 = parts[1].parse().unwrap_or(0);
+                let cutoff = now().saturating_sub(days * 86400);
+                for o in state.list_objects(&bucket, "") {
+                    if o.modified < cutoff && o.tier != parts[2] {
+                        candidates.push(serde_json::json!({"key": o.key, "size": o.size,
+                            "age_days": (now() - o.modified) / 86400,
+                            "from_tier": if o.tier.is_empty() { "local".to_string() } else { o.tier.clone() },
+                            "to_tier": parts[2], "stage": parts[0]}));
+                    }
+                }
+            }
+            return json(req, 200, serde_json::json!({"bucket": bucket, "policy": cfg.tier_policy,
+                "candidates": candidates,
+                "note": "planner only: move bytes with scripts/tier-*.py, then mark via POST /api/buckets/:b/tier-mark"}));
+        }
         // legal-hold {key, hold}
         let body = read_body(&mut req, 65536).unwrap_or_default();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -1341,6 +1371,24 @@ fn handle(state: Arc<State>, mut req: Request) {
                 let (_d, mp) = state.object_paths(&bucket, &key, &m.version_id);
                 let _ = fs::write(&mp, serde_json::to_string(&m).unwrap());
                 return json(req, 200, serde_json::json!({"bucket": bucket, "key": key, "legal_hold": hold}));
+            }
+            None => return err(req, 404, "object not found"),
+        }
+    }
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "tier-mark" && method == Method::Post {
+        let bucket = seg[2].clone();
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let key = v["key"].as_str().unwrap_or("").to_string();
+        let tier = v["tier"].as_str().unwrap_or("").to_string();
+        if !KNOWN_TIERS.contains(&tier.as_str()) { return err(req, 400, "unknown tier"); }
+        match state.latest_meta(&bucket, &key, None) {
+            Some(mut m) => {
+                m.tier = tier.clone();
+                let (_d, mp) = state.object_paths(&bucket, &key, &m.version_id);
+                let _ = fs::write(&mp, serde_json::to_string(&m).unwrap());
+                return json(req, 200, serde_json::json!({"bucket": bucket, "key": key, "tier": tier}));
             }
             None => return err(req, 404, "object not found"),
         }
