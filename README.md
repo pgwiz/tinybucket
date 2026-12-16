@@ -129,3 +129,43 @@ Deploy `frontend/` to Vercel (root directory `frontend`, framework Vite).
 The dashboard asks for backend endpoint + admin key, stored in browser only.
 
 MIT licensed.
+
+## Public install (precompiled, server-ready)
+
+One line on any Linux x86_64 server (downloads the latest GitHub
+Release binary, verifies SHA-256, installs systemd service, generates
+the admin key into `/etc/tinybucket/env`, root-only 0600):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pgwiz/tinybucket/main/install.sh | sudo bash
+curl -s http://127.0.0.1:8420/healthz
+sudo grep ADMIN_KEY /etc/tinybucket/env   # your admin key, keep secret
+```
+
+Then put nginx/Caddy TLS in front (e.g. `bucket.example.com` ->
+`127.0.0.1:8420`, wildcard cert if you want virtual-host buckets
+`mybucket.bucket.example.com`). Dashboard: deploy `frontend/` to
+Vercel (root directory `frontend`) and connect with your endpoint +
+admin key. Live reference deployment: backend
+`https://bucket.pgwiz.cloud`, dashboard
+https://tinybucket-theta.vercel.app/.
+
+## Backup/OTA key -> GitHub Actions secrets (public method)
+
+Never put the admin key in CI. Create a **scoped key** for one bucket
+(dashboard Keys, or `POST /api/keys {"bucket":"my-bucket","permission":"readwrite"}`),
+then store it as GitHub Actions secrets — piped, never printed:
+
+```bash
+printf '%s' "$KEY_ID"     | gh secret set TINYBUCKET_ACCESS_KEY_ID     --repo OWNER/REPO
+printf '%s' "$KEY_SECRET" | gh secret set TINYBUCKET_SECRET_ACCESS_KEY --repo OWNER/REPO
+printf '%s' 'https://bucket.example.com' | gh secret set TINYBUCKET_ENDPOINT --repo OWNER/REPO
+printf '%s' 'my-bucket'                  | gh secret set TINYBUCKET_BUCKET   --repo OWNER/REPO
+# repeat with --env production if the workflow uses an environment
+```
+
+Or in the browser: repo Settings -> Secrets and variables -> Actions
+-> New repository secret. Workflows read them as
+`${{ secrets.TINYBUCKET_* }}` in the publish step `env:` block.
+If a key is ever shown/shared, flag it (`POST /api/keys/:id/flag`)
+and rotate — only flagged keys can rotate, old secret dies instantly.
