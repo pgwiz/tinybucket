@@ -73,7 +73,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 26. ✅ Object tagging (put/get/delete tagging).
 27. ✅ Lifecycle rules: expire old versions, abort stale multipart, transition tier.
 28. ✅ Bucket policies (JSON, deny-by-default, public prefix rules).
-29. ⬜ Per-key quotas + usage accounting (bytes, requests).
+29. ✅ Per-key quotas + usage accounting (bytes, requests).
 30. ⬜ Audit log (who/what/when) with rotation.
 
 ### Backup-app features

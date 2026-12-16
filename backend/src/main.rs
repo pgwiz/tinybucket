@@ -36,6 +36,8 @@ struct AccessKey {
     bucket: String,
     permission: String, // read | write | readwrite
     created: u64,
+    #[serde(default)] quota_bytes: u64,
+    #[serde(default)] requests: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -1078,6 +1080,18 @@ fn handle(state: Arc<State>, mut req: Request) {
             return json(req, 200, serde_json::json!({"bucket": bucket, "public_read": cfg.public_read, "public_prefixes": cfg.public_prefixes, "deny_by_default": true}));
         }
     }
+    if seg == ["api", "usage"] && method == Method::Get {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let objs = state.list_objects(&name, "");
+                out.push(serde_json::json!({"bucket": name, "objects": objs.len(), "bytes": objs.iter().map(|o| o.size).sum::<u64>()}));
+            }
+        }
+        return json(req, 200, serde_json::json!({"usage": out}));
+    }
     if seg == ["api", "admin", "lifecycle", "run"] && method == Method::Post {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         let mut expired = 0u64; let mut aborted = 0u64;
@@ -1139,7 +1153,7 @@ fn handle(state: Arc<State>, mut req: Request) {
             Method::Get => {
                 let keys = state.keys.lock().unwrap();
                 let list: Vec<_> = keys.iter().map(|k| serde_json::json!({
-                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created
+                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created, "quota_bytes": k.quota_bytes
                 })).collect();
                 return json(req, 200, serde_json::json!({"keys": list}));
             }
@@ -1158,7 +1172,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                 let secret = random_hex(24);
                 state.keys.lock().unwrap().push(AccessKey {
                     id: id.clone(), secret_hash: sha256_hex(secret.as_bytes()), secret: secret.clone(),
-                    bucket: bucket.clone(), permission: permission.clone(), created: now(),
+                    bucket: bucket.clone(), permission: permission.clone(), created: now(), quota_bytes: v["quota_bytes"].as_u64().unwrap_or(0), requests: 0,
                 });
                 state.save_keys();
                 return json(req, 201, serde_json::json!({
