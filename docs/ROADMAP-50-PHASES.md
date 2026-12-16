@@ -82,7 +82,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 33. ✅ Deduplication by content hash across buckets.
 34. ✅ Compression option (zstd) per bucket.
 35. ✅ Scheduled backup agent (folders/DB dumps → bucket, retention keep-N).
-36. ⬜ Restore CLI: list snapshots, restore file/folder, verify checksums.
+36. ✅ Restore CLI: list snapshots, restore file/folder, verify checksums.
 37. ⬜ Integrity scrubber: periodic hash verify, report bit-rot.
 38. ⬜ Object lock / retention (WORM) for ransomware-resistant backups.
 39. ⬜ Replication to a second TinyBucket (VPS → VPS), async, resumable.
