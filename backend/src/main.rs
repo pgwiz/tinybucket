@@ -75,6 +75,11 @@ struct BucketConfig {
     #[serde(default)] lifecycle_expire_days: u64,
     #[serde(default)] abort_multipart_days: u64,
     #[serde(default)] public_prefixes: Vec<String>,
+    #[serde(default)] compression: bool,
+    #[serde(default)] lock_days: u64,
+    #[serde(default)] webhook_url: String,
+    #[serde(default)] placement: String,
+    #[serde(default)] tier_policy: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -316,7 +321,9 @@ fn store_stream_cc<R: Read>(state: &State, bucket: &str, key: &str, content_type
     store_stream_full(state, bucket, key, content_type, cache_control, HashMap::new(), reader)
 }
 fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_type: &str, cache_control: &str, metadata: HashMap<String, String>, reader: &mut R) -> io::Result<ObjectMeta> {
-    let versioning = state.bucket_config(bucket).versioning;
+    let bcfg = state.bucket_config(bucket);
+    let versioning = bcfg.versioning;
+    let encoding = if bcfg.compression { "gzip".to_string() } else { String::new() };
     let version_id = if versioning { random_hex(12) } else { "null".to_string() };
     let (data_path, meta_path) = state.object_paths(bucket, key, &version_id);
     fs::create_dir_all(state.objects_dir(bucket))?;
@@ -324,17 +331,23 @@ fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_ty
     let mut hasher = Sha256::new();
     let mut size: u64 = 0;
     {
-        let mut f = File::create(&tmp)?;
+        let raw = File::create(&tmp)?;
+        let mut sink: Box<dyn Write> = if encoding == "gzip" {
+            Box::new(flate2::write::GzEncoder::new(raw, flate2::Compression::default()))
+        } else { Box::new(raw) };
         let mut buf = [0u8; 65536];
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 { break; }
             hasher.update(&buf[..n]);
-            f.write_all(&buf[..n])?;
+            sink.write_all(&buf[..n])?;
             size += n as u64;
         }
-        f.sync_all()?;
+        sink.flush()?;
+        drop(sink);
+        File::open(&tmp)?.sync_all()?;
     }
+    let stored_size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(size);
     let etag = hex(&hasher.finalize());
     // Phase 33: dedup by content hash across buckets via hardlink.
     let mut deduped = false;
@@ -342,7 +355,7 @@ fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_ty
         for e in rd.flatten() {
             let bname = e.file_name().to_string_lossy().into_owned();
             for m in state.all_versions(&bname, "") {
-                if m.etag == etag && !m.delete_marker {
+                if m.etag == etag && !m.delete_marker && m.encoding == encoding {
                     let (existing, _) = state.object_paths(&bname, &m.key, &m.version_id);
                     if existing != data_path && existing.exists() {
                         let _ = fs::remove_file(&data_path);
@@ -360,12 +373,21 @@ fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_ty
         key: key.to_string(), size, etag,
         content_type: content_type.to_string(), modified: now(),
         version_id, seq, delete_marker: false, cache_control: cache_control.to_string(), metadata, tags: HashMap::new(),
-        deduped, encoding: String::new(), stored_size: size, retain_until: 0, legal_hold: false, tier: String::new(),
+        deduped, encoding, stored_size, retain_until: 0, legal_hold: false, tier: String::new(),
     };
     fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
     Ok(meta)
 }
 
+fn object_reader(state: &State, bucket: &str, meta: &ObjectMeta) -> io::Result<Box<dyn Read + Send>> {
+    let (data_path, _) = state.object_paths(bucket, &meta.key, &meta.version_id);
+    let file = File::open(&data_path)?;
+    if meta.encoding == "gzip" {
+        Ok(Box::new(flate2::read::GzDecoder::new(file)))
+    } else {
+        Ok(Box::new(file))
+    }
+}
 fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
     let spec = h.strip_prefix("bytes=")?.split(',').next()?.trim();
     let (a, b) = spec.split_once('-')?;
@@ -860,8 +882,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 let Some(m) = state.latest_meta(sb, sk, None) else {
                     return s3_error(req, 404, "NoSuchKey", "copy source not found");
                 };
-                let (data_path, _) = state.object_paths(sb, sk, &m.version_id);
-                let mut f = match File::open(&data_path) {
+                let mut f = match object_reader(&state, sb, &m) {
                     Ok(f) => f, Err(_) => return s3_error(req, 404, "NoSuchKey", "copy source data missing"),
                 };
                 return match store_stream(&state, &bucket, &key, &m.content_type, &mut f) {
@@ -909,8 +930,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             if meta.delete_marker && version.is_none() {
                 return s3_error(req, 404, "NoSuchKey", "object not found");
             }
-            let (data_path, _) = state.object_paths(&bucket, &key, &meta.version_id);
-            let mut file = match File::open(&data_path) {
+            let mut file = match object_reader(&state, &bucket, &meta) {
                 Ok(f) => f, Err(_) => return s3_error(req, 404, "NoSuchKey", "object data missing"),
             };
             let range = header(&req, "Range").and_then(|h| parse_range(&h, meta.size));
@@ -919,7 +939,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 None => (0, meta.size.saturating_sub(1), 200),
             };
             let len = if meta.size == 0 { 0 } else { end - start + 1 };
-            let _ = file.seek(SeekFrom::Start(start));
+            if start > 0 { let _ = io::copy(&mut file.by_ref().take(start), &mut io::sink()); }
             let reader: Box<dyn Read + Send> = if method == Method::Head {
                 Box::new(io::empty())
             } else { Box::new(file.take(len)) };
@@ -1213,6 +1233,22 @@ fn handle(state: Arc<State>, mut req: Request) {
                 return json(req, 200, serde_json::json!({"deleted": id}));
             }
             _ => return err(req, 405, "method not allowed"),
+        }
+    }
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "compression" {
+        let bucket = seg[2].clone();
+        if method == Method::Put {
+            if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+            let body = read_body(&mut req, 65536).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut cfg = state.bucket_config(&bucket);
+            cfg.compression = v["enabled"].as_bool().unwrap_or(false);
+            state.save_bucket_config(&bucket, &cfg);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "compression": cfg.compression, "encoding": "gzip"}));
+        }
+        if method == Method::Get {
+            let cfg = state.bucket_config(&bucket);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "compression": cfg.compression, "encoding": "gzip"}));
         }
     }
     if seg == ["api", "dedup"] && method == Method::Get {
@@ -1534,8 +1570,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                     return err(req, 404, "object not found");
                 };
                 if meta.delete_marker && version.is_none() { return err(req, 404, "object not found (delete marker)"); }
-                let (data_path, _meta_path) = state.object_paths(&bucket, &key, &meta.version_id);
-                let mut file = match File::open(&data_path) {
+                let mut file = match object_reader(&state, &bucket, &meta) {
                     Ok(f) => f, Err(_) => return err(req, 404, "object data missing"),
                 };
                 let range = header(&req, "Range").and_then(|h| parse_range(&h, meta.size));
@@ -1544,7 +1579,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                     None => (0, meta.size.saturating_sub(1), 200),
                 };
                 let len = if meta.size == 0 { 0 } else { end - start + 1 };
-                let _ = file.seek(SeekFrom::Start(start));
+                if start > 0 { let _ = io::copy(&mut file.by_ref().take(start), &mut io::sink()); }
                 let reader: Box<dyn Read + Send> = if method == Method::Head {
                     Box::new(io::empty())
                 } else {
