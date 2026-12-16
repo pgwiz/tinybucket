@@ -92,6 +92,8 @@ POST   /api/keys/:id/rotate               (admin)  flagged keys only, new secret
 GET    /api/admin/key-status              (admin)  flagged/generation, no secret
 POST   /api/admin/flag-key                (admin)  {flagged}
 POST   /api/admin/rotate-key              (admin)  flagged admin key only, new key gen+1
+POST   /api/admin/setup-link              (admin)  {domain} -> one-time setup PDF link
+GET    /setup/<token>                     one-time setup PDF, deleted after download
 POST   /api/presign                       {method,bucket,key,expires_in}
 PUT|GET|HEAD|DELETE /api/buckets/:b/objects/<key>?versionId=
 GET    /api/buckets/:b/objects?prefix=
@@ -142,9 +144,17 @@ curl -s http://127.0.0.1:8420/healthz
 sudo grep ADMIN_KEY /etc/tinybucket/env   # your admin key, keep secret
 ```
 
-Then put nginx/Caddy TLS in front (e.g. `bucket.example.com` ->
-`127.0.0.1:8420`, wildcard cert if you want virtual-host buckets
-`mybucket.bucket.example.com`). Dashboard: deploy `frontend/` to
+Automated setup (select domain, link it, one-time setup PDF):
+[docs/AUTOMATED-SETUP.md](docs/AUTOMATED-SETUP.md)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pgwiz/tinybucket/main/install.sh \
+  | sudo bash -s -- --domain bucket.example.com --email you@example.com
+# links domain (nginx + PUBLIC_HOST + TLS), prints ONE-TIME setup PDF link
+# https://bucket.example.com/setup/<token> - deleted after first download
+```
+
+Dashboard: deploy `frontend/` to
 Vercel (root directory `frontend`) and connect with your endpoint +
 admin key. Live reference deployment: backend
 `https://bucket.pgwiz.cloud`, dashboard

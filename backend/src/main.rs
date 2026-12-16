@@ -164,6 +164,118 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
+
+// ---------- Automated setup: one-time documentation PDF ----------
+// POST /api/admin/setup-link {domain, dashboard?} writes a setup PDF tailored
+// to the linked domain into DATA_DIR/setup/<sha256(token)>.pdf and returns a
+// one-time /setup/<token> link. GET that link serves the PDF exactly once,
+// then deletes it (24h expiry). The token itself is never stored or logged.
+fn pdf_escape(t: &str) -> String {
+    t.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
+        .chars().filter(|c| (*c as u32) < 128).collect()
+}
+fn make_pdf(lines: &[String]) -> Vec<u8> {
+    // Minimal dependency-free text PDF, Helvetica, paginated.
+    let mut wrapped: Vec<String> = Vec::new();
+    for l in lines {
+        if l.len() <= 96 { wrapped.push(l.clone()); continue; }
+        let mut rest = l.as_str();
+        while rest.len() > 96 {
+            let cut = rest[..96].rfind(' ').unwrap_or(96);
+            wrapped.push(rest[..cut].to_string());
+            rest = rest[cut..].trim_start();
+        }
+        wrapped.push(rest.to_string());
+    }
+    let pages: Vec<&[String]> = wrapped.chunks(46).collect();
+    let pages = if pages.is_empty() { vec![&[][..]] } else { pages };
+    // Objects: 1 catalog, 2 pages, 3 font, then per page: page obj + content obj
+    let mut objs: Vec<Vec<u8>> = Vec::new();
+    let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
+    objs.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    objs.push(format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len()).into_bytes());
+    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    for (i, page) in pages.iter().enumerate() {
+        let content_id = 5 + i * 2;
+        objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
+            /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", content_id).into_bytes());
+        let mut stream = String::from("BT /F1 10 Tf 48 794 Td 14 TL\n");
+        for line in page.iter() {
+            stream.push_str(&format!("({}) Tj T*\n", pdf_escape(line)));
+        }
+        stream.push_str("ET");
+        objs.push(format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), stream).into_bytes());
+    }
+    let mut out: Vec<u8> = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(obj);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in &offsets {
+        out.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        objs.len() + 1, xref).as_bytes());
+    out
+}
+fn valid_domain(d: &str) -> bool {
+    d.len() >= 4 && d.len() <= 253 && d.contains('.')
+        && d.split('.').all(|l| !l.is_empty() && l.len() <= 63
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !l.starts_with('-') && !l.ends_with('-'))
+}
+fn setup_pdf_lines(domain: &str, dashboard: &str, admin_key: &str) -> Vec<String> {
+    let ep = format!("https://{}", domain);
+    vec![
+        "TinyBucket - Initial Setup Documentation".into(),
+        "========================================".into(),
+        "".into(),
+        format!("Linked domain (endpoint): {}", ep),
+        format!("Health check:             {}/healthz", ep),
+        format!("Virtual-host buckets:     https://<bucket>.{}/<key>", domain),
+        format!("Path-style buckets:       {}/<bucket>/<key>", ep),
+        if dashboard.is_empty() { "Dashboard: deploy frontend/ to Vercel, connect with endpoint + admin key below.".into() }
+        else { format!("Dashboard:                {}", dashboard) },
+        "".into(),
+        "ADMIN KEY (keep secret - this PDF link works once, then it is deleted)".into(),
+        admin_key.to_string(),
+        "If this key is ever shown/shared: flag it (POST /api/admin/flag-key),".into(),
+        "then rotate (POST /api/admin/rotate-key). Only flagged keys can rotate;".into(),
+        "the old key dies immediately.".into(),
+        "".into(),
+        "S3 / R2-swap settings".into(),
+        format!("  Endpoint: {}   Region: auto   Addressing: path-style (virtual-host also works)", ep),
+        "  Access key: create a scoped key per bucket (dashboard Keys, or".into(),
+        "  POST /api/keys {\"bucket\":\"my-bucket\",\"permission\":\"readwrite\"}).".into(),
+        "  Never put the admin key in CI - scoped key into GitHub Actions secrets:".into(),
+        "    printf '%s' \"$KEY_ID\" | gh secret set TINYBUCKET_ACCESS_KEY_ID --repo OWNER/REPO".into(),
+        format!("    printf '%s' '{}' | gh secret set TINYBUCKET_ENDPOINT --repo OWNER/REPO", ep),
+        "".into(),
+        "boto3 example".into(),
+        "  import boto3; from botocore.config import Config".into(),
+        format!("  s3 = boto3.client('s3', endpoint_url='{}', region_name='auto',", ep),
+        "      aws_access_key_id='tb_...', aws_secret_access_key='...',".into(),
+        "      config=Config(signature_version='s3v4', s3={'addressing_style':'path'}))".into(),
+        "".into(),
+        "Domain linking".into(),
+        format!("  DNS: A/AAAA {} -> this server (DNS-only, not proxied, for large uploads).", domain),
+        format!("  Wildcard (virtual-host buckets): *.{} -> this server, wildcard TLS via", domain),
+        "  DNS-01: certbot certonly --dns-cloudflare -d '*.DOMAIN' -d DOMAIN".into(),
+        "  nginx reverse-proxies to 127.0.0.1:8420 (unlimited body, buffering off).".into(),
+        "".into(),
+        "Server".into(),
+        "  Service: systemctl status tinybucket   Env: /etc/tinybucket/env (0600)".into(),
+        "  Data: /var/lib/tinybucket (protect it - keys.json holds key secrets, 0600)".into(),
+        "  Regenerate this PDF: POST /api/admin/setup-link {\"domain\":\"...\"} (admin)".into(),
+        "  One-time link expires in 24h and is deleted after first download.".into(),
+    ]
+}
+
 impl State {
     fn bucket_dir(&self, bucket: &str) -> PathBuf {
         self.cfg.data_dir.join("buckets").join(bucket)
@@ -1097,7 +1209,7 @@ fn handle(state: Arc<State>, mut req: Request) {
     let path = url_decode(&path_raw);
     let mut seg: Vec<String> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
     // Phase 20: virtual-host-style bucket.host/key (path-style still works).
-    if seg.first().map(|s| s.as_str()) != Some("api") {
+    if seg.first().map(|s| s.as_str()) != Some("api") && seg.first().map(|s| s.as_str()) != Some("setup") {
         if let Some(b) = header(&req, "Host").and_then(|h| vhost_bucket(&h, &state.cfg.public_host)) {
             if seg.first() != Some(&b) { seg.insert(0, b); }
         }
@@ -1108,7 +1220,7 @@ fn handle(state: Arc<State>, mut req: Request) {
         let mut keys = state.keys.lock().unwrap();
         if let Some(k) = keys.iter_mut().find(|k| &k.id == id) { k.requests += 1; }
     }
-    if method != Method::Options && seg != ["healthz"] {
+    if method != Method::Options && seg != ["healthz"] && seg.first().map(|s| s.as_str()) != Some("setup") {
         let remote = req.remote_addr().map(|a| a.to_string()).unwrap_or_default();
         audit(&state, &format!("{:?}", method).to_uppercase(), &path, key_id.as_deref(), &remote);
     }
@@ -1129,6 +1241,56 @@ fn handle(state: Arc<State>, mut req: Request) {
         return json(req, 200, serde_json::json!({
             "service": "tinybucket", "version": VERSION, "ok": true,
             "rss_kb": rss_kb(), "uptime_s": now() - state.started
+        }));
+    }
+    // One-time setup PDF download: serves once, then deletes the file.
+    if seg.len() == 2 && seg[0] == "setup" {
+        if method != Method::Get { return err(req, 405, "method not allowed"); }
+        let token = &seg[1];
+        if !(32..=128).contains(&token.len()) || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return err(req, 404, "setup link not found or already used");
+        }
+        let file = state.cfg.data_dir.join("setup").join(format!("{}.pdf", sha256_hex(token.as_bytes())));
+        let meta = match fs::metadata(&file) { Ok(m) => m, Err(_) =>
+            return err(req, 404, "setup link not found or already used") };
+        let age = meta.modified().ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs()).unwrap_or(0);
+        if age > 86400 { let _ = fs::remove_file(&file);
+            return err(req, 410, "setup link expired - regenerate via POST /api/admin/setup-link"); }
+        let bytes = fs::read(&file).unwrap_or_default();
+        let _ = fs::remove_file(&file); // one-time: deleted before responding
+        let mut resp = Response::from_data(bytes).with_status_code(200);
+        for (k, v) in [("Content-Type", "application/pdf"),
+                       ("Content-Disposition", "attachment; filename=\"tinybucket-setup.pdf\""),
+                       ("Cache-Control", "no-store")] {
+            resp.add_header(Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap());
+        }
+        let _ = req.respond(resp);
+        return;
+    }
+    // Admin: generate a one-time setup PDF link for a linked domain.
+    if seg == ["api", "admin", "setup-link"] {
+        if method != Method::Post { return err(req, 405, "method not allowed"); }
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let domain = v["domain"].as_str().unwrap_or(&state.cfg.public_host).trim().to_lowercase();
+        if !valid_domain(&domain) { return err(req, 400, "invalid domain"); }
+        let dashboard = v["dashboard"].as_str().unwrap_or("").trim().to_string();
+        let pdf = make_pdf(&setup_pdf_lines(&domain, &dashboard, &state.admin_key()));
+        let dir = state.cfg.data_dir.join("setup");
+        let _ = fs::create_dir_all(&dir);
+        let token = random_hex(32);
+        let file = dir.join(format!("{}.pdf", sha256_hex(token.as_bytes())));
+        if fs::write(&file, &pdf).is_err() { return err(req, 500, "cannot write setup pdf"); }
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt;
+          let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600)); }
+        return json(req, 201, serde_json::json!({
+            "domain": domain, "one_time_path": format!("/setup/{}", token),
+            "one_time_url": format!("https://{}/setup/{}", domain, token),
+            "expires_in_hours": 24, "deleted_after_first_download": true
         }));
     }
     if !seg.is_empty() && seg[0] != "api" {
