@@ -1,0 +1,116 @@
+# TinyBucket
+
+Custom minimal **R2/S3-like backup storage** — one precompiled **Rust binary**
+(~920 KB, ~4 MB RAM), filesystem storage, plus a **TypeScript + Anime.js**
+dashboard deployed on Vercel.
+
+Built so it can **temporarily swap in for Cloudflare R2**: existing S3 clients
+(boto3, aws-cli, rclone, OTA publish scripts) keep working by changing only the
+endpoint and keys.
+
+## Features (v0.1)
+
+- Buckets, scoped access keys (read/write/readwrite), public-read toggle
+- **Object versioning** — enable/suspend, version ids, delete markers, list versions
+- **S3-compatible API (SigV4, path-style)**: list/create/head/delete bucket,
+  put/get/head/delete/copy object, multi-delete, ListObjectsV2
+  (prefix/delimiter/continuation), multipart upload, presigned URLs
+- JSON API for the dashboard, own HMAC presigned URLs
+- Range GET, ETag = SHA-256, streaming I/O (never loads a whole file in RAM)
+- CORS for the browser dashboard
+- Dashboard: buckets/objects/keys, multipart upload with progress,
+  presigned download links, versioning/public toggles, live backend RAM
+
+Roadmap: [docs/ROADMAP-50-PHASES.md](docs/ROADMAP-50-PHASES.md) — 50 phases
+including Google Drive/Photos, Dropbox, MEGA research, Telegram cold tier.
+
+## Run the backend
+
+```bash
+cd backend && cargo build --release
+ADMIN_KEY='change-me-long-random' DATA_DIR=/var/lib/tinybucket \
+  ADDR=127.0.0.1:8420 ./target/release/tinybucket
+```
+
+Env: `ADDR` (default `127.0.0.1:8420`), `DATA_DIR` (default `./data`),
+`ADMIN_KEY` (required for admin endpoints), `SIGNING_SECRET` (optional,
+auto-generated into `DATA_DIR/signing_secret`), `WORKERS` (default 8).
+
+systemd unit + install script: [deploy/](deploy/).
+
+## Swap R2 → TinyBucket (temporary)
+
+Anywhere a script uses R2's S3 endpoint, change:
+
+| Setting | R2 | TinyBucket |
+|---|---|---|
+| Endpoint | `https://<account>.r2.cloudflarestorage.com` | `https://<your-host>` |
+| Region | `auto` | `auto` |
+| Access key id | R2 token id | TinyBucket key id (`tb_…`) or `admin` |
+| Secret | R2 token secret | TinyBucket key secret |
+| Addressing | virtual-host/path | **path-style** |
+
+boto3 example:
+
+```python
+import boto3
+from botocore.config import Config
+s3 = boto3.client("s3", endpoint_url="https://bucket.example.com", region_name="auto",
+    aws_access_key_id="tb_…", aws_secret_access_key="…",
+    config=Config(signature_version="s3v4", s3={"addressing_style": "path"}))
+s3.upload_file("dukani-pos.apk", "ota-updates", "mobile/dukani-pos-latest.apk")
+```
+
+Honest limits vs R2: no edge cache/CDN, single VPS bandwidth, path-style only
+(virtual-host is roadmap phase 20). Keep R2 primary for public OTA; TinyBucket
+is the owned backup/mirror and emergency swap.
+
+## API quick reference
+
+JSON API (Bearer admin key or `X-Access-Key-Id`/`X-Access-Key-Secret`):
+
+```
+GET    /healthz
+GET    /api/stats                         (admin)
+GET|POST /api/buckets                     (admin create)
+DELETE /api/buckets/:name?force=1         (admin)
+GET|PUT  /api/buckets/:name/versioning    {enabled, public_read}
+GET    /api/buckets/:name/versions?prefix=
+GET|POST /api/keys                        (admin)  DELETE /api/keys/:id
+POST   /api/presign                       {method,bucket,key,expires_in}
+PUT|GET|HEAD|DELETE /api/buckets/:b/objects/<key>?versionId=
+GET    /api/buckets/:b/objects?prefix=
+POST   /api/buckets/:b/multipart          {key, content_type}
+PUT    /api/multipart/:id/parts/:n
+POST   /api/multipart/:id/complete        {parts:[1,2,3]}
+DELETE /api/multipart/:id
+```
+
+S3 API: same operations at `/<bucket>/<key>` with SigV4.
+
+## Tests
+
+```bash
+cd backend && cargo test --release
+ADDR=127.0.0.1:18420 DATA_DIR=/tmp/tb ADMIN_KEY=test-admin ./target/release/tinybucket &
+BASE=http://127.0.0.1:18420 ADMIN_KEY=test-admin python3 ../scripts/e2e.py
+BASE=http://127.0.0.1:18420 ADMIN_KEY=test-admin python3 ../scripts/s3_e2e.py  # needs boto3
+```
+
+## Security notes
+
+- `keys.json` (0600) stores access-key secrets because SigV4 verification needs
+  them — same model as MinIO/Garage. Protect `DATA_DIR`, run behind TLS.
+- Admin key is a bearer secret; rotate by changing env + restart.
+- Presigned URLs expire; versioning delete markers protect against accidents.
+
+## Frontend
+
+```bash
+cd frontend && npm install && npm run build   # Vite + TypeScript + Anime.js
+```
+
+Deploy `frontend/` to Vercel (root directory `frontend`, framework Vite).
+The dashboard asks for backend endpoint + admin key, stored in browser only.
+
+MIT licensed.

@@ -1,0 +1,21 @@
+[Unit]
+Description=TinyBucket custom backup storage
+After=network.target
+
+[Service]
+Type=simple
+User=tinybucket
+Group=tinybucket
+EnvironmentFile=/etc/tinybucket/env
+ExecStart=/usr/local/bin/tinybucket
+Restart=on-failure
+RestartSec=3
+# Low-RAM guardrails
+MemoryMax=256M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tinybucket
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

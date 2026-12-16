@@ -1,0 +1,1350 @@
+//! TinyBucket — custom minimal R2/S3-like backup storage.
+//! Single precompiled Rust binary, filesystem storage, streaming I/O.
+//! Features: buckets, scoped access keys, presigned URLs, Range GET,
+//! multipart upload, CORS for the TypeScript dashboard.
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+type HmacSha256 = Hmac<Sha256>;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone)]
+struct Config {
+    addr: String,
+    data_dir: PathBuf,
+    admin_key: String,
+    signing_secret: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct AccessKey {
+    id: String,
+    secret_hash: String,
+    /// Raw secret kept in keys.json (0600) because SigV4 verification needs it,
+    /// same model as MinIO/Garage access keys. Protect DATA_DIR.
+    #[serde(default)]
+    secret: String,
+    bucket: String,
+    permission: String, // read | write | readwrite
+    created: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ObjectMeta {
+    key: String,
+    size: u64,
+    etag: String,
+    content_type: String,
+    modified: u64,
+    #[serde(default = "default_version")]
+    version_id: String,
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    delete_marker: bool,
+}
+fn default_version() -> String { "null".to_string() }
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct BucketConfig {
+    #[serde(default)] versioning: bool,
+    #[serde(default)] public_read: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct MultipartMeta {
+    bucket: String,
+    key: String,
+    content_type: String,
+    created: u64,
+}
+
+struct State {
+    cfg: Config,
+    keys: Mutex<Vec<AccessKey>>,
+    started: u64,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+fn sha256_hex(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
+}
+fn random_hex(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    } else {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((t >> (i % 16 * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(37);
+        }
+    }
+    hex(&buf)
+}
+fn valid_bucket(name: &str) -> bool {
+    (3..=63).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-') && !name.ends_with('-')
+}
+fn rss_kb() -> u64 {
+    fs::read_to_string("/proc/self/status").ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).map(|l| l.to_string()))
+        .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
+impl State {
+    fn bucket_dir(&self, bucket: &str) -> PathBuf {
+        self.cfg.data_dir.join("buckets").join(bucket)
+    }
+    fn objects_dir(&self, bucket: &str) -> PathBuf {
+        self.bucket_dir(bucket).join("objects")
+    }
+    fn object_paths(&self, bucket: &str, key: &str, version: &str) -> (PathBuf, PathBuf) {
+        let h = sha256_hex(key.as_bytes());
+        let dir = self.objects_dir(bucket);
+        (dir.join(format!("{}.{}.data", h, version)), dir.join(format!("{}.{}.json", h, version)))
+    }
+    fn bucket_config(&self, bucket: &str) -> BucketConfig {
+        fs::read_to_string(self.bucket_dir(bucket).join("config.json")).ok()
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+    fn save_bucket_config(&self, bucket: &str, cfg: &BucketConfig) {
+        let _ = fs::create_dir_all(self.bucket_dir(bucket));
+        let _ = fs::write(self.bucket_dir(bucket).join("config.json"),
+            serde_json::to_string(cfg).unwrap());
+    }
+    fn all_versions(&self, bucket: &str, prefix: &str) -> Vec<ObjectMeta> {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.objects_dir(bucket)) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "json").unwrap_or(false) {
+                    if let Ok(s) = fs::read_to_string(&p) {
+                        if let Ok(m) = serde_json::from_str::<ObjectMeta>(&s) {
+                            if m.key.starts_with(prefix) { out.push(m); }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key).then(b.seq.cmp(&a.seq)));
+        out
+    }
+    fn latest_meta(&self, bucket: &str, key: &str, version: Option<&str>) -> Option<ObjectMeta> {
+        self.all_versions(bucket, key).into_iter()
+            .filter(|m| m.key == key)
+            .filter(|m| version.map(|v| v == m.version_id).unwrap_or(true))
+            .max_by_key(|m| m.seq)
+    }
+    fn save_keys(&self) {
+        let keys = self.keys.lock().unwrap();
+        if let Ok(s) = serde_json::to_string_pretty(&*keys) {
+            let path = self.cfg.data_dir.join("keys.json");
+            let _ = fs::write(&path, s);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    fn list_objects(&self, bucket: &str, prefix: &str) -> Vec<ObjectMeta> {
+        let mut latest: HashMap<String, ObjectMeta> = HashMap::new();
+        for m in self.all_versions(bucket, prefix) {
+            let e = latest.entry(m.key.clone()).or_insert_with(|| m.clone());
+            if m.seq > e.seq { *e = m; }
+        }
+        let mut out: Vec<ObjectMeta> = latest.into_values().filter(|m| !m.delete_marker).collect();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
+    }
+    fn sign(&self, method: &str, bucket: &str, key: &str, expires: u64) -> String {
+        let mut mac = HmacSha256::new_from_slice(&self.cfg.signing_secret).unwrap();
+        mac.update(format!("{}\n{}\n{}\n{}", method, bucket, key, expires).as_bytes());
+        hex(&mac.finalize().into_bytes())
+    }
+}
+
+// ---------- HTTP helpers ----------
+fn header(req: &Request, name: &str) -> Option<String> {
+    req.headers().iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().to_string())
+}
+fn cors_headers(req: &Request) -> Vec<Header> {
+    let origin = header(req, "Origin").unwrap_or_else(|| "*".into());
+    vec![
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET,PUT,POST,DELETE,HEAD,OPTIONS"[..]).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Authorization,Content-Type,X-Admin-Key,X-Access-Key-Id,X-Access-Key-Secret,Range"[..]).unwrap(),
+        Header::from_bytes(&b"Access-Control-Expose-Headers"[..], &b"ETag,Content-Range,Accept-Ranges,Content-Length"[..]).unwrap(),
+        Header::from_bytes(&b"Vary"[..], &b"Origin"[..]).unwrap(),
+    ]
+}
+fn json(req: Request, status: u16, value: serde_json::Value) {
+    let body = value.to_string();
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
+    for h in cors_headers(&req) { resp.add_header(h); }
+    resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+    let _ = req.respond(resp);
+}
+fn err(req: Request, status: u16, msg: &str) {
+    json(req, status, serde_json::json!({"error": msg}));
+}
+fn read_body(req: &mut Request, limit: u64) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    req.as_reader().take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+fn parse_query(qs: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for pair in qs.split('&').filter(|s| !s.is_empty()) {
+        let mut it = pair.splitn(2, '=');
+        let k = url_decode(it.next().unwrap_or(""));
+        let v = url_decode(it.next().unwrap_or(""));
+        m.insert(k, v);
+    }
+    m
+}
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    out.push(v); i += 3;
+                } else { out.push(bytes[i]); i += 1; }
+            }
+            b'+' => { out.push(b' '); i += 1; }
+            b => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn url_encode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+        _ => format!("%{:02X}", b),
+    }).collect()
+}
+
+// ---------- Auth ----------
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Perm { None, Read, Write, ReadWrite, Admin }
+impl Perm {
+    fn can_read(&self) -> bool { matches!(self, Perm::Read | Perm::ReadWrite | Perm::Admin) }
+    fn can_write(&self) -> bool { matches!(self, Perm::Write | Perm::ReadWrite | Perm::Admin) }
+}
+fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
+    let bearer = header(req, "Authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.to_string()));
+    if let Some(tok) = &bearer {
+        if !state.cfg.admin_key.is_empty() && tok == &state.cfg.admin_key { return Perm::Admin; }
+    }
+    if let Some(k) = header(req, "X-Admin-Key") {
+        if !state.cfg.admin_key.is_empty() && k == state.cfg.admin_key { return Perm::Admin; }
+    }
+    let (id, secret) = match (header(req, "X-Access-Key-Id"), header(req, "X-Access-Key-Secret")) {
+        (Some(i), Some(s)) => (Some(i), Some(s)),
+        _ => match bearer.as_deref().and_then(|t| t.split_once('.')) {
+            Some((i, s)) => (Some(i.to_string()), Some(s.to_string())),
+            None => (None, None),
+        },
+    };
+    if let (Some(id), Some(secret)) = (id, secret) {
+        let keys = state.keys.lock().unwrap();
+        if let Some(k) = keys.iter().find(|k| k.id == id) {
+            if k.secret_hash == sha256_hex(secret.as_bytes()) {
+                if bucket.map(|b| b == k.bucket).unwrap_or(true) {
+                    return match k.permission.as_str() {
+                        "read" => Perm::Read,
+                        "write" => Perm::Write,
+                        _ => Perm::ReadWrite,
+                    };
+                }
+            }
+        }
+    }
+    Perm::None
+}
+fn presigned_ok(state: &State, method: &str, bucket: &str, key: &str, q: &HashMap<String, String>) -> bool {
+    let (Some(exp), Some(sig)) = (q.get("expires"), q.get("sig")) else { return false };
+    let Ok(exp) = exp.parse::<u64>() else { return false };
+    if exp < now() { return false; }
+    state.sign(method, bucket, key, exp) == *sig
+}
+
+// ---------- Object IO ----------
+fn store_stream<R: Read>(state: &State, bucket: &str, key: &str, content_type: &str, reader: &mut R) -> io::Result<ObjectMeta> {
+    let versioning = state.bucket_config(bucket).versioning;
+    let version_id = if versioning { random_hex(12) } else { "null".to_string() };
+    let (data_path, meta_path) = state.object_paths(bucket, key, &version_id);
+    fs::create_dir_all(state.objects_dir(bucket))?;
+    let tmp = data_path.with_extension(format!("tmp{}", random_hex(4)));
+    let mut hasher = Sha256::new();
+    let mut size: u64 = 0;
+    {
+        let mut f = File::create(&tmp)?;
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+            f.write_all(&buf[..n])?;
+            size += n as u64;
+        }
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &data_path)?;
+    let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    let meta = ObjectMeta {
+        key: key.to_string(), size, etag: hex(&hasher.finalize()),
+        content_type: content_type.to_string(), modified: now(),
+        version_id, seq, delete_marker: false,
+    };
+    fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
+    Ok(meta)
+}
+
+fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = h.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    if a.is_empty() {
+        let suffix: u64 = b.parse().ok()?;
+        if suffix == 0 || size == 0 { return None; }
+        Some((size.saturating_sub(suffix), size - 1))
+    } else {
+        let start: u64 = a.parse().ok()?;
+        if start >= size { return None; }
+        let end: u64 = if b.is_empty() { size - 1 } else { b.parse::<u64>().ok()?.min(size - 1) };
+        if end < start { return None; }
+        Some((start, end))
+    }
+}
+
+
+// ---------- S3-compatible API (SigV4, path-style) ----------
+// Lets aws-cli / boto3 / R2 publish scripts swap endpoint to TinyBucket.
+fn url_encode_query(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{:02X}", b),
+    }).collect()
+}
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;")
+}
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&apos;", "'").replace("&amp;", "&")
+}
+fn iso8601(epoch: u64) -> String {
+    // civil-from-days algorithm
+    let days = (epoch / 86400) as i64;
+    let secs = epoch % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365*yoe + yoe/4 - yoe/100);
+    let mp = (5*doy + 2)/153;
+    let d = doy - (153*mp+2)/5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z", y, m, d, secs/3600, (secs%3600)/60, secs%60)
+}
+fn xml_resp(req: Request, status: u16, body: String) {
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
+    for h in cors_headers(&req) { resp.add_header(h); }
+    resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"application/xml"[..]).unwrap());
+    let _ = req.respond(resp);
+}
+fn s3_error(req: Request, status: u16, code: &str, msg: &str) {
+    xml_resp(req, status, format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{}</Code><Message>{}</Message></Error>",
+        code, xml_escape(msg)));
+}
+fn hmac_bytes(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+/// Verify SigV4 (header or presigned query). Returns Perm for the bucket.
+fn sigv4_auth(state: &State, req: &Request, method_str: &str, path_raw: &str,
+              query: &HashMap<String, String>, bucket: Option<&str>) -> Perm {
+    let (credential, signed_headers, signature, amz_date, payload_hash);
+    if let Some(authz) = header(req, "Authorization") {
+        if !authz.starts_with("AWS4-HMAC-SHA256") { return Perm::None; }
+        let mut cred = ""; let mut sh = ""; let mut sig = "";
+        for part in authz["AWS4-HMAC-SHA256".len()..].split(',') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("Credential=") { cred = v; }
+            if let Some(v) = part.strip_prefix("SignedHeaders=") { sh = v; }
+            if let Some(v) = part.strip_prefix("Signature=") { sig = v; }
+        }
+        credential = cred.to_string(); signed_headers = sh.to_string(); signature = sig.to_string();
+        amz_date = header(req, "x-amz-date").unwrap_or_default();
+        payload_hash = header(req, "x-amz-content-sha256").unwrap_or_else(|| "UNSIGNED-PAYLOAD".into());
+    } else if query.get("X-Amz-Algorithm").map(|v| v.as_str()) == Some("AWS4-HMAC-SHA256") {
+        credential = query.get("X-Amz-Credential").cloned().unwrap_or_default();
+        signed_headers = query.get("X-Amz-SignedHeaders").cloned().unwrap_or_default();
+        signature = query.get("X-Amz-Signature").cloned().unwrap_or_default();
+        amz_date = query.get("X-Amz-Date").cloned().unwrap_or_default();
+        payload_hash = "UNSIGNED-PAYLOAD".to_string();
+        // expiry check
+        if let (Some(exp), Ok(secs)) = (query.get("X-Amz-Expires"), query.get("X-Amz-Expires").map(|v| v.parse::<u64>()).unwrap_or(Ok(0))) {
+            let _ = exp;
+            // amz_date YYYYMMDDTHHMMSSZ -> rough epoch via days; reuse check: signed date + expires > now
+            if let Some(signed_epoch) = parse_amz_date(&amz_date) {
+                if signed_epoch + secs < now() { return Perm::None; }
+            }
+        }
+    } else {
+        return Perm::None;
+    }
+    let cred_parts: Vec<&str> = credential.split('/').collect();
+    if cred_parts.len() != 5 { return Perm::None; }
+    let (access_id, date, region) = (cred_parts[0], cred_parts[1], cred_parts[2]);
+    let (secret, perm) = if access_id == "admin" {
+        (state.cfg.admin_key.clone(), Perm::Admin)
+    } else {
+        let keys = state.keys.lock().unwrap();
+        match keys.iter().find(|k| k.id == access_id) {
+            Some(k) if !k.secret.is_empty() => {
+                if bucket.map(|b| b != k.bucket).unwrap_or(false) { return Perm::None; }
+                let p = match k.permission.as_str() {
+                    "read" => Perm::Read, "write" => Perm::Write, _ => Perm::ReadWrite };
+                (k.secret.clone(), p)
+            }
+            _ => return Perm::None,
+        }
+    };
+    if secret.is_empty() { return Perm::None; }
+    // Canonical request
+    let canonical_uri = if path_raw.is_empty() { "/".to_string() } else { path_raw.to_string() };
+    let mut qpairs: Vec<(String, String)> = query.iter()
+        .filter(|(k, _)| *k != "X-Amz-Signature")
+        .map(|(k, v)| (url_encode_query(k), url_encode_query(v))).collect();
+    qpairs.sort();
+    let canonical_qs = qpairs.iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join("&");
+    let mut canonical_headers = String::new();
+    for name in signed_headers.split(';') {
+        let value = if name == "host" {
+            header(req, "Host").unwrap_or_default()
+        } else {
+            header(req, name).unwrap_or_default()
+        };
+        canonical_headers.push_str(&format!("{}:{}\n", name, value.trim()));
+    }
+    let canonical_request = format!("{}\n{}\n{}\n{}\n{}\n{}",
+        method_str, canonical_uri, canonical_qs, canonical_headers, signed_headers, payload_hash);
+    let scope = format!("{}/{}/s3/aws4_request", date, region);
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date, scope, sha256_hex(canonical_request.as_bytes()));
+    let k_date = hmac_bytes(format!("AWS4{}", secret).as_bytes(), date.as_bytes());
+    let k_region = hmac_bytes(&k_date, region.as_bytes());
+    let k_service = hmac_bytes(&k_region, b"s3");
+    let k_signing = hmac_bytes(&k_service, b"aws4_request");
+    let expected = hex(&hmac_bytes(&k_signing, string_to_sign.as_bytes()));
+    if expected == signature { perm } else { Perm::None }
+}
+fn parse_amz_date(s: &str) -> Option<u64> {
+    // YYYYMMDDTHHMMSSZ
+    if s.len() < 15 { return None; }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: i64 = s[4..6].parse().ok()?;
+    let d: i64 = s[6..8].parse().ok()?;
+    let hh: u64 = s[9..11].parse().ok()?;
+    let mm: u64 = s[11..13].parse().ok()?;
+    let ss: u64 = s[13..15].parse().ok()?;
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days as u64) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
+             query: HashMap<String, String>, path_raw: String) {
+    let method = req.method().clone();
+    let method_str = format!("{:?}", method).to_uppercase();
+    // List buckets: GET /
+    if seg.is_empty() {
+        let perm = sigv4_auth(&state, &req, &method_str, &path_raw, &query, None);
+        let perm = if perm == Perm::None { auth(&state, &req, None) } else { perm };
+        if perm == Perm::None { return s3_error(req, 403, "AccessDenied", "auth required"); }
+        let mut names = Vec::new();
+        if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+            for e in rd.flatten() { if e.path().is_dir() { names.push(e.file_name().to_string_lossy().into_owned()); } }
+        }
+        names.sort();
+        let buckets_xml: String = names.iter().map(|n| format!(
+            "<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>",
+            xml_escape(n), iso8601(state.started))).collect();
+        return xml_resp(req, 200, format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Owner><ID>tinybucket</ID></Owner><Buckets>{}</Buckets></ListAllMyBucketsResult>",
+            buckets_xml));
+    }
+    let bucket = seg[0].clone();
+    if !valid_bucket(&bucket) { return s3_error(req, 400, "InvalidBucketName", "invalid bucket"); }
+    let perm_sig = sigv4_auth(&state, &req, &method_str, &path_raw, &query, Some(&bucket));
+    let perm = if perm_sig == Perm::None { auth(&state, &req, Some(&bucket)) } else { perm_sig };
+
+    // Bucket-level operations
+    if seg.len() == 1 {
+        match method {
+            Method::Put if query.contains_key("versioning") => {
+                if perm != Perm::Admin { return s3_error(req, 403, "AccessDenied", "admin required"); }
+                let body = String::from_utf8_lossy(&read_body(&mut req, 65536).unwrap_or_default()).into_owned();
+                let mut cfg = state.bucket_config(&bucket);
+                cfg.versioning = body.contains("<Status>Enabled</Status>");
+                state.save_bucket_config(&bucket, &cfg);
+                let mut resp = Response::empty(StatusCode(200));
+                for h in cors_headers(&req) { resp.add_header(h); }
+                let _ = req.respond(resp);
+                return;
+            }
+            Method::Put => {
+                if perm != Perm::Admin { return s3_error(req, 403, "AccessDenied", "admin required"); }
+                let _ = fs::create_dir_all(state.objects_dir(&bucket));
+                let mut resp = Response::empty(StatusCode(200));
+                for h in cors_headers(&req) { resp.add_header(h); }
+                resp.add_header(Header::from_bytes(&b"Location"[..], format!("/{}", bucket).as_bytes()).unwrap());
+                let _ = req.respond(resp);
+                return;
+            }
+            Method::Head => {
+                if perm == Perm::None { return s3_error(req, 403, "AccessDenied", "auth required"); }
+                let status = if state.bucket_dir(&bucket).is_dir() { 200 } else { 404 };
+                let mut resp = Response::empty(StatusCode(status));
+                for h in cors_headers(&req) { resp.add_header(h); }
+                let _ = req.respond(resp);
+                return;
+            }
+            Method::Delete => {
+                if perm != Perm::Admin { return s3_error(req, 403, "AccessDenied", "admin required"); }
+                if !state.list_objects(&bucket, "").is_empty() {
+                    return s3_error(req, 409, "BucketNotEmpty", "bucket not empty");
+                }
+                let _ = fs::remove_dir_all(state.bucket_dir(&bucket));
+                let mut resp = Response::empty(StatusCode(204));
+                for h in cors_headers(&req) { resp.add_header(h); }
+                let _ = req.respond(resp);
+                return;
+            }
+            Method::Get if query.contains_key("versioning") => {
+                if !perm.can_read() { return s3_error(req, 403, "AccessDenied", "read required"); }
+                let status = if state.bucket_config(&bucket).versioning { "<Status>Enabled</Status>" } else { "" };
+                return xml_resp(req, 200, format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{}</VersioningConfiguration>", status));
+            }
+            Method::Get if query.contains_key("versions") => {
+                if !perm.can_read() { return s3_error(req, 403, "AccessDenied", "read required"); }
+                let prefix = query.get("prefix").cloned().unwrap_or_default();
+                let mut xml = String::new();
+                for v in state.all_versions(&bucket, &prefix) {
+                    if v.delete_marker {
+                        xml.push_str(&format!("<DeleteMarker><Key>{}</Key><VersionId>{}</VersionId><IsLatest>true</IsLatest><LastModified>{}</LastModified></DeleteMarker>",
+                            xml_escape(&v.key), v.version_id, iso8601(v.modified)));
+                    } else {
+                        xml.push_str(&format!("<Version><Key>{}</Key><VersionId>{}</VersionId><IsLatest>true</IsLatest><LastModified>{}</LastModified><ETag>\"{}\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Version>",
+                            xml_escape(&v.key), v.version_id, iso8601(v.modified), v.etag, v.size));
+                    }
+                }
+                return xml_resp(req, 200, format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{}</Name><Prefix>{}</Prefix><IsTruncated>false</IsTruncated>{}</ListVersionsResult>",
+                    xml_escape(&bucket), xml_escape(&prefix), xml));
+            }
+            Method::Post if query.contains_key("delete") => {
+                if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+                let body = String::from_utf8_lossy(&read_body(&mut req, 1_000_000).unwrap_or_default()).into_owned();
+                let mut deleted = String::new();
+                for chunk in body.split("<Key>").skip(1) {
+                    if let Some(end) = chunk.find("</Key>") {
+                        let key = xml_unescape(&chunk[..end]);
+                        if let Some(m) = state.latest_meta(&bucket, &key, None) {
+                            let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
+                            let _ = fs::remove_file(d); let _ = fs::remove_file(mp);
+                        }
+                        deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(&key)));
+                    }
+                }
+                return xml_resp(req, 200, format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{}</DeleteResult>", deleted));
+            }
+            Method::Get => {
+                // ListObjects V1/V2
+                if !perm.can_read() && !state.bucket_config(&bucket).public_read {
+                    return s3_error(req, 403, "AccessDenied", "read required");
+                }
+                if !state.bucket_dir(&bucket).is_dir() {
+                    return s3_error(req, 404, "NoSuchBucket", "bucket not found");
+                }
+                let prefix = query.get("prefix").cloned().unwrap_or_default();
+                let delimiter = query.get("delimiter").cloned().unwrap_or_default();
+                let max_keys: usize = query.get("max-keys").and_then(|v| v.parse().ok()).unwrap_or(1000);
+                let token = query.get("continuation-token").cloned().unwrap_or_default();
+                let all = state.list_objects(&bucket, &prefix);
+                let mut contents = String::new();
+                let mut prefixes: Vec<String> = Vec::new();
+                let mut count = 0usize;
+                let mut truncated = false;
+                let mut last_key = String::new();
+                for o in all.iter().filter(|o| o.key.as_str() > token.as_str()) {
+                    if !delimiter.is_empty() {
+                        let rest = &o.key[prefix.len()..];
+                        if let Some(idx) = rest.find(&delimiter) {
+                            let p = format!("{}{}", prefix, &rest[..idx + delimiter.len()]);
+                            if !prefixes.contains(&p) { prefixes.push(p); }
+                            continue;
+                        }
+                    }
+                    if count >= max_keys { truncated = true; break; }
+                    count += 1;
+                    last_key = o.key.clone();
+                    contents.push_str(&format!(
+                        "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>\"{}\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                        xml_escape(&o.key), iso8601(o.modified), o.etag, o.size));
+                }
+                let common: String = prefixes.iter().map(|p| format!(
+                    "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", xml_escape(p))).collect();
+                let next = if truncated {
+                    format!("<NextContinuationToken>{}</NextContinuationToken>", xml_escape(&last_key))
+                } else { String::new() };
+                return xml_resp(req, 200, format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{}</MaxKeys><IsTruncated>{}</IsTruncated>{}{}{}</ListBucketResult>",
+                    xml_escape(&bucket), xml_escape(&prefix), count, max_keys, truncated, contents, common, next));
+            }
+            _ => return s3_error(req, 405, "MethodNotAllowed", "method not allowed"),
+        }
+    }
+
+    // Object-level
+    let key = seg[1..].join("/");
+    // Multipart S3 style
+    if method == Method::Post && query.contains_key("uploads") {
+        if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+        let upload_id = random_hex(16);
+        let dir = state.cfg.data_dir.join("multipart").join(&upload_id);
+        let _ = fs::create_dir_all(dir.join("parts"));
+        let meta = MultipartMeta { bucket: bucket.clone(), key: key.clone(),
+            content_type: header(&req, "Content-Type").unwrap_or_else(|| "application/octet-stream".into()),
+            created: now() };
+        let _ = fs::write(dir.join("meta.json"), serde_json::to_string(&meta).unwrap());
+        return xml_resp(req, 200, format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>",
+            xml_escape(&bucket), xml_escape(&key), upload_id));
+    }
+    if let Some(upload_id) = query.get("uploadId").cloned() {
+        if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+        if !upload_id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return s3_error(req, 400, "InvalidArgument", "bad uploadId");
+        }
+        let dir = state.cfg.data_dir.join("multipart").join(&upload_id);
+        let meta: Option<MultipartMeta> = fs::read_to_string(dir.join("meta.json")).ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let Some(meta) = meta else { return s3_error(req, 404, "NoSuchUpload", "upload not found"); };
+        if method == Method::Put {
+            let Some(part) = query.get("partNumber").and_then(|v| v.parse::<u32>().ok()) else {
+                return s3_error(req, 400, "InvalidArgument", "partNumber required");
+            };
+            let part_path = dir.join("parts").join(part.to_string());
+            let tmp = dir.join("parts").join(format!("{}.tmp{}", part, random_hex(4)));
+            let mut hasher = Sha256::new();
+            {
+                let mut f = match File::create(&tmp) { Ok(f) => f, Err(e) => return s3_error(req, 500, "InternalError", &e.to_string()) };
+                let mut buf = [0u8; 65536];
+                loop {
+                    match req.as_reader().read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => { hasher.update(&buf[..n]); let _ = f.write_all(&buf[..n]); }
+                        Err(e) => return s3_error(req, 500, "InternalError", &e.to_string()),
+                    }
+                }
+            }
+            let _ = fs::rename(&tmp, &part_path);
+            let mut resp = Response::empty(StatusCode(200));
+            for h in cors_headers(&req) { resp.add_header(h); }
+            resp.add_header(Header::from_bytes(&b"ETag"[..],
+                format!("\"{}\"", hex(&hasher.finalize())).as_bytes()).unwrap());
+            let _ = req.respond(resp);
+            return;
+        }
+        if method == Method::Post {
+            let body = String::from_utf8_lossy(&read_body(&mut req, 1_000_000).unwrap_or_default()).into_owned();
+            let mut parts: Vec<u32> = Vec::new();
+            for chunk in body.split("<PartNumber>").skip(1) {
+                if let Some(end) = chunk.find("</PartNumber>") {
+                    if let Ok(n) = chunk[..end].trim().parse() { parts.push(n); }
+                }
+            }
+            parts.sort_unstable(); parts.dedup();
+            struct PartReader { files: std::collections::VecDeque<File> }
+            impl Read for PartReader {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    loop {
+                        match self.files.front_mut() {
+                            None => return Ok(0),
+                            Some(f) => { let n = f.read(buf)?;
+                                if n == 0 { self.files.pop_front(); } else { return Ok(n); } }
+                        }
+                    }
+                }
+            }
+            let mut files = std::collections::VecDeque::new();
+            for p in &parts {
+                match File::open(dir.join("parts").join(p.to_string())) {
+                    Ok(f) => files.push_back(f),
+                    Err(_) => return s3_error(req, 400, "InvalidPart", &format!("missing part {}", p)),
+                }
+            }
+            let mut reader = PartReader { files };
+            return match store_stream(&state, &meta.bucket, &meta.key, &meta.content_type, &mut reader) {
+                Ok(m) => {
+                    let _ = fs::remove_dir_all(&dir);
+                    xml_resp(req, 200, format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Location>/{}/{}</Location><Bucket>{}</Bucket><Key>{}</Key><ETag>\"{}\"</ETag></CompleteMultipartUploadResult>",
+                        xml_escape(&meta.bucket), xml_escape(&meta.key),
+                        xml_escape(&meta.bucket), xml_escape(&meta.key), m.etag))
+                }
+                Err(e) => s3_error(req, 500, "InternalError", &e.to_string()),
+            };
+        }
+        if method == Method::Delete {
+            let _ = fs::remove_dir_all(&dir);
+            let mut resp = Response::empty(StatusCode(204));
+            for h in cors_headers(&req) { resp.add_header(h); }
+            let _ = req.respond(resp);
+            return;
+        }
+        return s3_error(req, 405, "MethodNotAllowed", "method not allowed");
+    }
+
+    match method {
+        Method::Put => {
+            if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+            if !state.bucket_dir(&bucket).is_dir() {
+                return s3_error(req, 404, "NoSuchBucket", "bucket not found");
+            }
+            // CopyObject
+            if let Some(src) = header(&req, "x-amz-copy-source") {
+                let src = url_decode(src.trim_start_matches('/'));
+                let Some((sb, sk)) = src.split_once('/') else {
+                    return s3_error(req, 400, "InvalidArgument", "bad copy source");
+                };
+                let Some(m) = state.latest_meta(sb, sk, None) else {
+                    return s3_error(req, 404, "NoSuchKey", "copy source not found");
+                };
+                let (data_path, _) = state.object_paths(sb, sk, &m.version_id);
+                let mut f = match File::open(&data_path) {
+                    Ok(f) => f, Err(_) => return s3_error(req, 404, "NoSuchKey", "copy source data missing"),
+                };
+                return match store_stream(&state, &bucket, &key, &m.content_type, &mut f) {
+                    Ok(nm) => xml_resp(req, 200, format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LastModified>{}</LastModified><ETag>\"{}\"</ETag></CopyObjectResult>",
+                        iso8601(nm.modified), nm.etag)),
+                    Err(e) => s3_error(req, 500, "InternalError", &e.to_string()),
+                };
+            }
+            let ct = header(&req, "Content-Type").unwrap_or_else(|| "application/octet-stream".into());
+            struct ReqReader<'a>(&'a mut Request);
+            impl Read for ReqReader<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.as_reader().read(buf) }
+            }
+            let mut reader = ReqReader(&mut req);
+            match store_stream(&state, &bucket, &key, &ct, &mut reader) {
+                Ok(m) => {
+                    let mut resp = Response::empty(StatusCode(200));
+                    for h in cors_headers(&req) { resp.add_header(h); }
+                    resp.add_header(Header::from_bytes(&b"ETag"[..], format!("\"{}\"", m.etag).as_bytes()).unwrap());
+                    resp.add_header(Header::from_bytes(&b"x-amz-version-id"[..], m.version_id.as_bytes()).unwrap());
+                    let _ = req.respond(resp);
+                }
+                Err(e) => s3_error(req, 500, "InternalError", &e.to_string()),
+            }
+        }
+        Method::Get | Method::Head => {
+            if !perm.can_read() && !state.bucket_config(&bucket).public_read {
+                return s3_error(req, 403, "AccessDenied", "read required");
+            }
+            let version = query.get("versionId").map(|v| v.as_str());
+            let Some(meta) = state.latest_meta(&bucket, &key, version) else {
+                return s3_error(req, 404, "NoSuchKey", "object not found");
+            };
+            if meta.delete_marker && version.is_none() {
+                return s3_error(req, 404, "NoSuchKey", "object not found");
+            }
+            let (data_path, _) = state.object_paths(&bucket, &key, &meta.version_id);
+            let mut file = match File::open(&data_path) {
+                Ok(f) => f, Err(_) => return s3_error(req, 404, "NoSuchKey", "object data missing"),
+            };
+            let range = header(&req, "Range").and_then(|h| parse_range(&h, meta.size));
+            let (start, end, status) = match range {
+                Some((s, e)) => (s, e, 206),
+                None => (0, meta.size.saturating_sub(1), 200),
+            };
+            let len = if meta.size == 0 { 0 } else { end - start + 1 };
+            let _ = file.seek(SeekFrom::Start(start));
+            let reader: Box<dyn Read + Send> = if method == Method::Head {
+                Box::new(io::empty())
+            } else { Box::new(file.take(len)) };
+            let mut resp = Response::new(StatusCode(status), cors_headers(&req), reader, Some(len as usize), None)
+                .with_chunked_threshold(usize::MAX);
+            resp.add_header(Header::from_bytes(&b"Content-Type"[..], meta.content_type.as_bytes()).unwrap());
+            resp.add_header(Header::from_bytes(&b"ETag"[..], format!("\"{}\"", meta.etag).as_bytes()).unwrap());
+            resp.add_header(Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap());
+            resp.add_header(Header::from_bytes(&b"x-amz-version-id"[..], meta.version_id.as_bytes()).unwrap());
+            resp.add_header(Header::from_bytes(&b"Last-Modified"[..], iso8601(meta.modified).as_bytes()).unwrap());
+            resp.add_header(Header::from_bytes(&b"Content-Length"[..], len.to_string().as_bytes()).unwrap());
+            if status == 206 {
+                resp.add_header(Header::from_bytes(&b"Content-Range"[..],
+                    format!("bytes {}-{}/{}", start, end, meta.size).as_bytes()).unwrap());
+            }
+            let _ = req.respond(resp);
+        }
+        Method::Delete => {
+            if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+            if let Some(version) = query.get("versionId") {
+                let (d, mp) = state.object_paths(&bucket, &key, version);
+                let _ = fs::remove_file(d); let _ = fs::remove_file(mp);
+            } else if state.bucket_config(&bucket).versioning {
+                let version_id = random_hex(12);
+                let (_d, meta_path) = state.object_paths(&bucket, &key, &version_id);
+                let _ = fs::create_dir_all(state.objects_dir(&bucket));
+                let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+                let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
+                    content_type: String::new(), modified: now(), version_id,
+                    seq, delete_marker: true };
+                let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
+            } else if let Some(m) = state.latest_meta(&bucket, &key, None) {
+                let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
+                let _ = fs::remove_file(d); let _ = fs::remove_file(mp);
+            }
+            let mut resp = Response::empty(StatusCode(204));
+            for h in cors_headers(&req) { resp.add_header(h); }
+            let _ = req.respond(resp);
+        }
+        _ => s3_error(req, 405, "MethodNotAllowed", "method not allowed"),
+    }
+}
+
+fn handle(state: Arc<State>, mut req: Request) {
+    let method = req.method().clone();
+    let url = req.url().to_string();
+    let (path_raw, qs) = match url.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (url.clone(), String::new()),
+    };
+    let query = parse_query(&qs);
+    let path = url_decode(&path_raw);
+    let seg: Vec<String> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+
+    if method == Method::Options {
+        let mut resp = Response::empty(StatusCode(204));
+        for h in cors_headers(&req) { resp.add_header(h); }
+        let _ = req.respond(resp);
+        return;
+    }
+
+    // S3 ListBuckets is GET / with SigV4 auth
+    if seg.is_empty() && (header(&req, "Authorization").map(|v| v.starts_with("AWS4")).unwrap_or(false)
+        || query.contains_key("X-Amz-Algorithm")) {
+        return handle_s3(state, req, seg, query, path_raw);
+    }
+    // Health / root
+    if seg.is_empty() || seg == ["healthz"] {
+        return json(req, 200, serde_json::json!({
+            "service": "tinybucket", "version": VERSION, "ok": true,
+            "rss_kb": rss_kb(), "uptime_s": now() - state.started
+        }));
+    }
+    if !seg.is_empty() && seg[0] != "api" {
+        return handle_s3(state, req, seg, query, path_raw);
+    }
+    if seg == ["api", "stats"] {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let mut buckets = 0u64; let mut objects = 0u64; let mut bytes = 0u64;
+        if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    buckets += 1;
+                    for o in state.list_objects(&e.file_name().to_string_lossy(), "") {
+                        objects += 1; bytes += o.size;
+                    }
+                }
+            }
+        }
+        return json(req, 200, serde_json::json!({
+            "buckets": buckets, "objects": objects, "bytes": bytes,
+            "rss_kb": rss_kb(), "version": VERSION, "uptime_s": now() - state.started
+        }));
+    }
+
+    // Buckets admin
+    if seg == ["api", "buckets"] {
+        match method {
+            Method::Get => {
+                if auth(&state, &req, None) == Perm::None { return err(req, 403, "auth required"); }
+                let mut names = Vec::new();
+                if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+                    for e in rd.flatten() {
+                        if e.path().is_dir() { names.push(e.file_name().to_string_lossy().into_owned()); }
+                    }
+                }
+                names.sort();
+                let list: Vec<_> = names.iter().map(|n| {
+                    let objs = state.list_objects(n, "");
+                    let cfg = state.bucket_config(n);
+                    serde_json::json!({"name": n, "objects": objs.len(),
+                        "bytes": objs.iter().map(|o| o.size).sum::<u64>(),
+                        "versioning": cfg.versioning, "public_read": cfg.public_read})
+                }).collect();
+                return json(req, 200, serde_json::json!({"buckets": list}));
+            }
+            Method::Post => {
+                if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let name = v["name"].as_str().unwrap_or("").to_string();
+                if !valid_bucket(&name) { return err(req, 400, "invalid bucket name (lowercase, digits, -, 3-63)"); }
+                let _ = fs::create_dir_all(state.objects_dir(&name));
+                return json(req, 201, serde_json::json!({"name": name, "created": true}));
+            }
+            _ => return err(req, 405, "method not allowed"),
+        }
+    }
+    if seg.len() == 3 && seg[0] == "api" && seg[1] == "buckets" && method == Method::Delete {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let name = &seg[2];
+        if !valid_bucket(name) { return err(req, 400, "invalid bucket"); }
+        let force = query.get("force").map(|v| v == "1" || v == "true").unwrap_or(false);
+        if !force && !state.list_objects(name, "").is_empty() {
+            return err(req, 409, "bucket not empty (use ?force=1)");
+        }
+        let _ = fs::remove_dir_all(state.bucket_dir(name));
+        return json(req, 200, serde_json::json!({"deleted": name}));
+    }
+
+    // Bucket versioning config + version list
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "versioning" {
+        let bucket = seg[2].clone();
+        if !valid_bucket(&bucket) || !state.bucket_dir(&bucket).is_dir() {
+            return err(req, 404, "bucket not found");
+        }
+        match method {
+            Method::Get => {
+                if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+                let cfg = state.bucket_config(&bucket);
+                return json(req, 200, serde_json::json!({"bucket": bucket, "versioning": cfg.versioning, "public_read": cfg.public_read}));
+            }
+            Method::Put => {
+                if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut cfg = state.bucket_config(&bucket);
+                if let Some(b) = v["enabled"].as_bool() { cfg.versioning = b; }
+                if let Some(b) = v["public_read"].as_bool() { cfg.public_read = b; }
+                state.save_bucket_config(&bucket, &cfg);
+                return json(req, 200, serde_json::json!({"bucket": bucket, "versioning": cfg.versioning, "public_read": cfg.public_read}));
+            }
+            _ => return err(req, 405, "method not allowed"),
+        }
+    }
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "versions" && method == Method::Get {
+        let bucket = seg[2].clone();
+        if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+        let prefix = query.get("prefix").cloned().unwrap_or_default();
+        return json(req, 200, serde_json::json!({"bucket": bucket, "versions": state.all_versions(&bucket, &prefix)}));
+    }
+
+    // Access keys admin
+    if seg == ["api", "keys"] {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        match method {
+            Method::Get => {
+                let keys = state.keys.lock().unwrap();
+                let list: Vec<_> = keys.iter().map(|k| serde_json::json!({
+                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created
+                })).collect();
+                return json(req, 200, serde_json::json!({"keys": list}));
+            }
+            Method::Post => {
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let bucket = v["bucket"].as_str().unwrap_or("").to_string();
+                let permission = v["permission"].as_str().unwrap_or("readwrite").to_string();
+                if !valid_bucket(&bucket) || !state.bucket_dir(&bucket).is_dir() {
+                    return err(req, 400, "bucket does not exist");
+                }
+                if !["read", "write", "readwrite"].contains(&permission.as_str()) {
+                    return err(req, 400, "permission must be read|write|readwrite");
+                }
+                let id = format!("tb_{}", random_hex(8));
+                let secret = random_hex(24);
+                state.keys.lock().unwrap().push(AccessKey {
+                    id: id.clone(), secret_hash: sha256_hex(secret.as_bytes()), secret: secret.clone(),
+                    bucket: bucket.clone(), permission: permission.clone(), created: now(),
+                });
+                state.save_keys();
+                return json(req, 201, serde_json::json!({
+                    "id": id, "secret": secret, "bucket": bucket, "permission": permission,
+                    "note": "secret shown once"
+                }));
+            }
+            _ => return err(req, 405, "method not allowed"),
+        }
+    }
+    if seg.len() == 3 && seg[0] == "api" && seg[1] == "keys" && method == Method::Delete {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        state.keys.lock().unwrap().retain(|k| k.id != seg[2]);
+        state.save_keys();
+        return json(req, 200, serde_json::json!({"deleted": seg[2]}));
+    }
+
+    // Presign
+    if seg == ["api", "presign"] && method == Method::Post {
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let m = v["method"].as_str().unwrap_or("GET").to_uppercase();
+        let bucket = v["bucket"].as_str().unwrap_or("").to_string();
+        let key = v["key"].as_str().unwrap_or("").to_string();
+        let ttl = v["expires_in"].as_u64().unwrap_or(3600).min(7 * 24 * 3600);
+        if !valid_bucket(&bucket) || key.is_empty() { return err(req, 400, "bucket and key required"); }
+        let perm = auth(&state, &req, Some(&bucket));
+        let allowed = if m == "GET" || m == "HEAD" { perm.can_read() } else { perm.can_write() };
+        if !allowed { return err(req, 403, "not allowed to presign this"); }
+        let expires = now() + ttl;
+        let sig = state.sign(&m, &bucket, &key, expires);
+        let url = format!("/api/buckets/{}/objects/{}?expires={}&sig={}",
+            bucket, url_encode(&key), expires, sig);
+        return json(req, 200, serde_json::json!({"url": url, "method": m, "expires": expires}));
+    }
+
+    // Multipart initiate: POST /api/buckets/:b/multipart
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "multipart" && method == Method::Post {
+        let bucket = seg[2].clone();
+        if !auth(&state, &req, Some(&bucket)).can_write() { return err(req, 403, "write required"); }
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let key = v["key"].as_str().unwrap_or("").to_string();
+        if key.is_empty() { return err(req, 400, "key required"); }
+        let upload_id = random_hex(16);
+        let dir = state.cfg.data_dir.join("multipart").join(&upload_id);
+        let _ = fs::create_dir_all(dir.join("parts"));
+        let meta = MultipartMeta {
+            bucket, key,
+            content_type: v["content_type"].as_str().unwrap_or("application/octet-stream").to_string(),
+            created: now(),
+        };
+        let _ = fs::write(dir.join("meta.json"), serde_json::to_string(&meta).unwrap());
+        return json(req, 201, serde_json::json!({"upload_id": upload_id}));
+    }
+    // Multipart part/complete/abort/list
+    if seg.len() >= 3 && seg[0] == "api" && seg[1] == "multipart" {
+        let upload_id = seg[2].clone();
+        if !upload_id.chars().all(|c| c.is_ascii_hexdigit()) { return err(req, 400, "bad upload_id"); }
+        let dir = state.cfg.data_dir.join("multipart").join(&upload_id);
+        let meta: Option<MultipartMeta> = fs::read_to_string(dir.join("meta.json")).ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let Some(meta) = meta else { return err(req, 404, "upload not found"); };
+        if !auth(&state, &req, Some(&meta.bucket)).can_write() { return err(req, 403, "write required"); }
+
+        if seg.len() == 5 && seg[3] == "parts" && method == Method::Put {
+            let Ok(part) = seg[4].parse::<u32>() else { return err(req, 400, "bad part number"); };
+            if part == 0 || part > 10000 { return err(req, 400, "part 1-10000"); }
+            let part_path = dir.join("parts").join(part.to_string());
+            let tmp = dir.join("parts").join(format!("{}.tmp{}", part, random_hex(4)));
+            let mut hasher = Sha256::new(); let mut size = 0u64;
+            {
+                let mut f = match File::create(&tmp) { Ok(f) => f, Err(e) => return err(req, 500, &e.to_string()) };
+                let mut buf = [0u8; 65536];
+                loop {
+                    match req.as_reader().read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => { hasher.update(&buf[..n]); let _ = f.write_all(&buf[..n]); size += n as u64; }
+                        Err(e) => return err(req, 500, &e.to_string()),
+                    }
+                }
+            }
+            let _ = fs::rename(&tmp, &part_path);
+            return json(req, 200, serde_json::json!({"part": part, "size": size, "etag": hex(&hasher.finalize())}));
+        }
+        if seg.len() == 4 && seg[3] == "complete" && method == Method::Post {
+            let body = read_body(&mut req, 1_000_000).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut parts: Vec<u32> = v["parts"].as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+                .unwrap_or_default();
+            if parts.is_empty() {
+                if let Ok(rd) = fs::read_dir(dir.join("parts")) {
+                    parts = rd.flatten().filter_map(|e| e.file_name().to_string_lossy().parse().ok()).collect();
+                }
+            }
+            parts.sort_unstable(); parts.dedup();
+            if parts.is_empty() { return err(req, 400, "no parts"); }
+            // Stream parts in order into the object store.
+            struct PartReader { files: std::collections::VecDeque<File> }
+            impl Read for PartReader {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    loop {
+                        match self.files.front_mut() {
+                            None => return Ok(0),
+                            Some(f) => {
+                                let n = f.read(buf)?;
+                                if n == 0 { self.files.pop_front(); } else { return Ok(n); }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut files = std::collections::VecDeque::new();
+            for p in &parts {
+                match File::open(dir.join("parts").join(p.to_string())) {
+                    Ok(f) => files.push_back(f),
+                    Err(_) => return err(req, 400, &format!("missing part {}", p)),
+                }
+            }
+            let mut reader = PartReader { files };
+            match store_stream(&state, &meta.bucket, &meta.key, &meta.content_type, &mut reader) {
+                Ok(m) => {
+                    let _ = fs::remove_dir_all(&dir);
+                    return json(req, 201, serde_json::json!({"key": m.key, "size": m.size, "etag": m.etag, "version_id": m.version_id}));
+                }
+                Err(e) => return err(req, 500, &e.to_string()),
+            }
+        }
+        if seg.len() == 3 && method == Method::Delete {
+            let _ = fs::remove_dir_all(&dir);
+            return json(req, 200, serde_json::json!({"aborted": upload_id}));
+        }
+        if seg.len() == 3 && method == Method::Get {
+            let mut parts = Vec::new();
+            if let Ok(rd) = fs::read_dir(dir.join("parts")) {
+                for e in rd.flatten() {
+                    if let Ok(n) = e.file_name().to_string_lossy().parse::<u32>() {
+                        let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                        parts.push(serde_json::json!({"part": n, "size": size}));
+                    }
+                }
+            }
+            parts.sort_by_key(|p| p["part"].as_u64().unwrap_or(0));
+            return json(req, 200, serde_json::json!({
+                "upload_id": upload_id, "bucket": meta.bucket, "key": meta.key, "parts": parts
+            }));
+        }
+        return err(req, 405, "method not allowed");
+    }
+
+    // Objects: /api/buckets/:b/objects[/<key...>]
+    if seg.len() >= 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "objects" {
+        let bucket = seg[2].clone();
+        if !valid_bucket(&bucket) { return err(req, 400, "invalid bucket"); }
+        if seg.len() == 4 {
+            if method != Method::Get { return err(req, 405, "method not allowed"); }
+            if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+            let prefix = query.get("prefix").cloned().unwrap_or_default();
+            let objs = state.list_objects(&bucket, &prefix);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "objects": objs}));
+        }
+        let key = seg[4..].join("/");
+        if key.is_empty() || key.contains("..") { return err(req, 400, "invalid key"); }
+        let method_str = format!("{:?}", method).to_uppercase();
+        match method {
+            Method::Put => {
+                let allowed = auth(&state, &req, Some(&bucket)).can_write()
+                    || presigned_ok(&state, "PUT", &bucket, &key, &query);
+                if !allowed { return err(req, 403, "write required"); }
+                if !state.bucket_dir(&bucket).is_dir() { return err(req, 404, "bucket not found"); }
+                let ct = header(&req, "Content-Type").unwrap_or_else(|| "application/octet-stream".into());
+                // Take reader out via a wrapper: tiny_http Request implements Read through as_reader.
+                struct ReqReader<'a>(&'a mut Request);
+                impl Read for ReqReader<'_> {
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                        self.0.as_reader().read(buf)
+                    }
+                }
+                let mut reader = ReqReader(&mut req);
+                match store_stream(&state, &bucket, &key, &ct, &mut reader) {
+                    Ok(m) => return json(req, 201, serde_json::json!({"key": m.key, "size": m.size, "etag": m.etag, "version_id": m.version_id})),
+                    Err(e) => return err(req, 500, &e.to_string()),
+                }
+            }
+            Method::Get | Method::Head => {
+                let allowed = auth(&state, &req, Some(&bucket)).can_read()
+                    || state.bucket_config(&bucket).public_read
+                    || presigned_ok(&state, &method_str, &bucket, &key, &query)
+                    || presigned_ok(&state, "GET", &bucket, &key, &query);
+                if !allowed { return err(req, 403, "read required"); }
+                let version = query.get("versionId").map(|v| v.as_str());
+                let Some(meta) = state.latest_meta(&bucket, &key, version) else {
+                    return err(req, 404, "object not found");
+                };
+                if meta.delete_marker && version.is_none() { return err(req, 404, "object not found (delete marker)"); }
+                let (data_path, _meta_path) = state.object_paths(&bucket, &key, &meta.version_id);
+                let mut file = match File::open(&data_path) {
+                    Ok(f) => f, Err(_) => return err(req, 404, "object data missing"),
+                };
+                let range = header(&req, "Range").and_then(|h| parse_range(&h, meta.size));
+                let (start, end, status) = match range {
+                    Some((s, e)) => (s, e, 206),
+                    None => (0, meta.size.saturating_sub(1), 200),
+                };
+                let len = if meta.size == 0 { 0 } else { end - start + 1 };
+                let _ = file.seek(SeekFrom::Start(start));
+                let reader: Box<dyn Read + Send> = if method == Method::Head {
+                    Box::new(io::empty())
+                } else {
+                    Box::new(file.take(len))
+                };
+                let mut resp = Response::new(StatusCode(status), cors_headers(&req), reader, Some(len as usize), None)
+                    .with_chunked_threshold(usize::MAX);
+                resp.add_header(Header::from_bytes(&b"Content-Type"[..], meta.content_type.as_bytes()).unwrap());
+                resp.add_header(Header::from_bytes(&b"ETag"[..], format!("\"{}\"", meta.etag).as_bytes()).unwrap());
+                resp.add_header(Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap());
+                resp.add_header(Header::from_bytes(&b"x-amz-version-id"[..], meta.version_id.as_bytes()).unwrap());
+                if status == 206 {
+                    resp.add_header(Header::from_bytes(&b"Content-Range"[..],
+                        format!("bytes {}-{}/{}", start, end, meta.size).as_bytes()).unwrap());
+                }
+                let _ = req.respond(resp);
+                return;
+            }
+            Method::Delete => {
+                if !auth(&state, &req, Some(&bucket)).can_write() { return err(req, 403, "write required"); }
+                if let Some(version) = query.get("versionId") {
+                    let (data_path, meta_path) = state.object_paths(&bucket, &key, version);
+                    let existed = meta_path.exists();
+                    let _ = fs::remove_file(&data_path);
+                    let _ = fs::remove_file(&meta_path);
+                    return json(req, 200, serde_json::json!({"deleted": key, "version_id": version, "existed": existed}));
+                }
+                if state.bucket_config(&bucket).versioning {
+                    // Delete marker: current version hidden, history kept.
+                    let version_id = random_hex(12);
+                    let (_d, meta_path) = state.object_paths(&bucket, &key, &version_id);
+                    let _ = fs::create_dir_all(state.objects_dir(&bucket));
+                    let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+                    let marker = ObjectMeta { key: key.clone(), size: 0, etag: String::new(),
+                        content_type: String::new(), modified: now(), version_id: version_id.clone(),
+                        seq, delete_marker: true };
+                    let _ = fs::write(&meta_path, serde_json::to_string(&marker).unwrap());
+                    return json(req, 200, serde_json::json!({"deleted": key, "delete_marker": true, "version_id": version_id}));
+                }
+                let (data_path, meta_path) = state.object_paths(&bucket, &key, "null");
+                let existed = meta_path.exists();
+                let _ = fs::remove_file(&data_path);
+                let _ = fs::remove_file(&meta_path);
+                return json(req, 200, serde_json::json!({"deleted": key, "existed": existed}));
+            }
+            _ => return err(req, 405, "method not allowed"),
+        }
+    }
+
+    err(req, 404, "not found")
+}
+
+fn load_config() -> Config {
+    let data_dir = PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "./data".into()));
+    let _ = fs::create_dir_all(data_dir.join("buckets"));
+    let _ = fs::create_dir_all(data_dir.join("multipart"));
+    let secret_path = data_dir.join("signing_secret");
+    let signing_secret = if let Ok(s) = std::env::var("SIGNING_SECRET") {
+        s.into_bytes()
+    } else if let Ok(s) = fs::read_to_string(&secret_path) {
+        s.trim().as_bytes().to_vec()
+    } else {
+        let s = random_hex(32);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&secret_path) { let _ = f.write_all(s.as_bytes()); }
+        s.into_bytes()
+    };
+    Config {
+        addr: std::env::var("ADDR").unwrap_or_else(|_| "127.0.0.1:8420".into()),
+        data_dir,
+        admin_key: std::env::var("ADMIN_KEY").unwrap_or_default(),
+        signing_secret,
+    }
+}
+
+fn main() {
+    let cfg = load_config();
+    if cfg.admin_key.is_empty() {
+        eprintln!("WARNING: ADMIN_KEY not set — admin endpoints disabled");
+    }
+    let keys: Vec<AccessKey> = fs::read_to_string(cfg.data_dir.join("keys.json")).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let state = Arc::new(State { cfg: cfg.clone(), keys: Mutex::new(keys), started: now() });
+    let server = Server::http(&cfg.addr).expect("bind failed");
+    println!("tinybucket {} listening on {} data={}", VERSION, cfg.addr, cfg.data_dir.display());
+    let server = Arc::new(server);
+    // Small fixed thread pool: predictable RAM.
+    let workers: usize = std::env::var("WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let server = server.clone();
+        let state = state.clone();
+        handles.push(std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                handle(state.clone(), req);
+            }
+        }));
+    }
+    for h in handles { let _ = h.join(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bucket_names() {
+        assert!(valid_bucket("backups-2026"));
+        assert!(!valid_bucket("Bad_Name"));
+        assert!(!valid_bucket("ab"));
+        assert!(!valid_bucket("-abc"));
+    }
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=900-", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_range("bytes=0-9999", 1000), Some((0, 999)));
+    }
+    #[test]
+    fn url_codec() {
+        assert_eq!(url_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(url_encode("a b/c"), "a%20b/c");
+    }
+    #[test]
+    fn hash_known() {
+        assert_eq!(sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+}
