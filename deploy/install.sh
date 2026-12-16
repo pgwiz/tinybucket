@@ -13,6 +13,7 @@ ADDR=127.0.0.1:8420
 DATA_DIR=/var/lib/tinybucket
 ADMIN_KEY=$ADMIN_KEY
 WORKERS=8
+PUBLIC_HOST=${TINYBUCKET_DOMAIN:-localhost}
 ENV
   chmod 600 /etc/tinybucket/env
   echo "Generated ADMIN_KEY in /etc/tinybucket/env (root only)"
