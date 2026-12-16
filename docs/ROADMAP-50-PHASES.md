@@ -93,7 +93,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 42. ✅ Google Drive tier (OAuth, chunked resumable upload, encrypted blobs).
 43. ✅ Dropbox tier (upload sessions, encrypted blobs).
 44. ✅ Google Photos sink for photo backups only (documented limits).
-45. ⬜ Telegram cold tier: chunked encrypted blobs to private channel, index local.
+45. ✅ Telegram cold tier: chunked encrypted blobs to private channel, index local.
 46. ⬜ MEGA research spike: supported API/ToS verdict before any code.
 47. ⬜ Tiering policy: hot local → warm Drive/Dropbox → cold Telegram, lifecycle-driven.
 48. ⬜ Restore-from-tier drill + tier health checks in dashboard.
