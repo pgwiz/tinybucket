@@ -62,7 +62,7 @@ The common feature set every S3/R2/MinIO/Garage user assumes:
 17. ✅ systemd deploy on oracle-51, localhost first, measured RSS.
 18. ✅ Vercel frontend deploy.
 19. ✅ boto3 e2e proving R2-swap shape (publish APK-style object, range, presign).
-20. ⬜ Virtual-host-style addressing (`bucket.host/key`) + wildcard TLS.
+20. ✅ Virtual-host-style addressing (`bucket.host/key`) + wildcard TLS.
 
 ### R2-swap hardening
 21. ⬜ Point Dukani OTA publish script at TinyBucket in a dry run; diff manifests.
