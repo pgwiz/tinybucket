@@ -376,9 +376,26 @@ fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_ty
         deduped, encoding, stored_size, retain_until: if bcfg.lock_days > 0 { now() + bcfg.lock_days * 86400 } else { 0 }, legal_hold: false, tier: String::new(),
     };
     fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
+    notify_webhook(state, "object.created", bucket, key, &meta.etag, meta.size);
     Ok(meta)
 }
 
+fn notify_webhook(state: &State, event: &str, bucket: &str, key: &str, etag: &str, size: u64) {
+    let url = state.bucket_config(bucket).webhook_url;
+    if url.is_empty() { return; }
+    let body = serde_json::json!({"event": event, "bucket": bucket, "key": key,
+        "etag": etag, "size": size, "ts": now()}).to_string();
+    let mut mac = HmacSha256::new_from_slice(&state.cfg.signing_secret).unwrap();
+    mac.update(body.as_bytes());
+    let sig = hex(&mac.finalize().into_bytes());
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("curl")
+            .args(["-sS", "-m", "10", "-X", "POST", "-H", "Content-Type: application/json",
+                   "-H", &format!("X-TinyBucket-Signature: sha256={}", sig),
+                   "--data-binary", &body, &url])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    });
+}
 fn is_locked(meta: &ObjectMeta) -> bool { meta.legal_hold || meta.retain_until > now() }
 fn object_reader(state: &State, bucket: &str, meta: &ObjectMeta) -> io::Result<Box<dyn Read + Send>> {
     let (data_path, _) = state.object_paths(bucket, &meta.key, &meta.version_id);
@@ -1257,7 +1274,7 @@ fn handle(state: Arc<State>, mut req: Request) {
             return json(req, 200, serde_json::json!({"bucket": bucket, "compression": cfg.compression, "encoding": "gzip"}));
         }
     }
-    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && (seg[3] == "object-lock" || seg[3] == "legal-hold") {
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && (seg[3] == "object-lock" || seg[3] == "legal-hold" || seg[3] == "webhook") {
         let bucket = seg[2].clone();
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         if seg[3] == "object-lock" {
@@ -1271,6 +1288,18 @@ fn handle(state: Arc<State>, mut req: Request) {
             }
             let cfg = state.bucket_config(&bucket);
             return json(req, 200, serde_json::json!({"bucket": bucket, "lock_days": cfg.lock_days}));
+        }
+        if seg[3] == "webhook" {
+            if method == Method::Put {
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut cfg = state.bucket_config(&bucket);
+                cfg.webhook_url = v["url"].as_str().unwrap_or("").to_string();
+                state.save_bucket_config(&bucket, &cfg);
+                return json(req, 200, serde_json::json!({"bucket": bucket, "webhook_url": cfg.webhook_url}));
+            }
+            let cfg = state.bucket_config(&bucket);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "webhook_url": cfg.webhook_url}));
         }
         // legal-hold {key, hold}
         let body = read_body(&mut req, 65536).unwrap_or_default();
@@ -1675,6 +1704,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                 if let Some(m) = state.latest_meta(&bucket, &key, query.get("versionId").map(|v| v.as_str())) {
                     if is_locked(&m) { return err(req, 403, "object locked (retention/legal hold)"); }
                 }
+                notify_webhook(&state, "object.deleted", &bucket, &key, "", 0);
                 if let Some(version) = query.get("versionId") {
                     let (data_path, meta_path) = state.object_paths(&bucket, &key, version);
                     let existed = meta_path.exists();
