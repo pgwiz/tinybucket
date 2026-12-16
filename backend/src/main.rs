@@ -1348,7 +1348,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                 let days: u64 = parts[1].parse().unwrap_or(0);
                 let cutoff = now().saturating_sub(days * 86400);
                 for o in state.list_objects(&bucket, "") {
-                    if o.modified < cutoff && o.tier != parts[2] {
+                    if o.modified <= cutoff && o.tier != parts[2] {
                         candidates.push(serde_json::json!({"key": o.key, "size": o.size,
                             "age_days": (now() - o.modified) / 86400,
                             "from_tier": if o.tier.is_empty() { "local".to_string() } else { o.tier.clone() },
