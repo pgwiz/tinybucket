@@ -373,12 +373,13 @@ fn store_stream_full<R: Read>(state: &State, bucket: &str, key: &str, content_ty
         key: key.to_string(), size, etag,
         content_type: content_type.to_string(), modified: now(),
         version_id, seq, delete_marker: false, cache_control: cache_control.to_string(), metadata, tags: HashMap::new(),
-        deduped, encoding, stored_size, retain_until: 0, legal_hold: false, tier: String::new(),
+        deduped, encoding, stored_size, retain_until: if bcfg.lock_days > 0 { now() + bcfg.lock_days * 86400 } else { 0 }, legal_hold: false, tier: String::new(),
     };
     fs::write(&meta_path, serde_json::to_string(&meta).unwrap())?;
     Ok(meta)
 }
 
+fn is_locked(meta: &ObjectMeta) -> bool { meta.legal_hold || meta.retain_until > now() }
 fn object_reader(state: &State, bucket: &str, meta: &ObjectMeta) -> io::Result<Box<dyn Read + Send>> {
     let (data_path, _) = state.object_paths(bucket, &meta.key, &meta.version_id);
     let file = File::open(&data_path)?;
@@ -673,8 +674,10 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                     if let Some(end) = chunk.find("</Key>") {
                         let key = xml_unescape(&chunk[..end]);
                         if let Some(m) = state.latest_meta(&bucket, &key, None) {
-                            let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
-                            let _ = fs::remove_file(d); let _ = fs::remove_file(mp);
+                            if !is_locked(&m) {
+                                let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
+                                let _ = fs::remove_file(d); let _ = fs::remove_file(mp);
+                            }
                         }
                         deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(&key)));
                     }
@@ -967,6 +970,9 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
         }
         Method::Delete => {
             if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+            if let Some(m) = state.latest_meta(&bucket, &key, query.get("versionId").map(|v| v.as_str())) {
+                if is_locked(&m) { return s3_error(req, 403, "ObjectLocked", "object locked (retention/legal hold)"); }
+            }
             if let Some(version) = query.get("versionId") {
                 let (d, mp) = state.object_paths(&bucket, &key, version);
                 let _ = fs::remove_file(d); let _ = fs::remove_file(mp);
@@ -1251,6 +1257,36 @@ fn handle(state: Arc<State>, mut req: Request) {
             return json(req, 200, serde_json::json!({"bucket": bucket, "compression": cfg.compression, "encoding": "gzip"}));
         }
     }
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && (seg[3] == "object-lock" || seg[3] == "legal-hold") {
+        let bucket = seg[2].clone();
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        if seg[3] == "object-lock" {
+            if method == Method::Put {
+                let body = read_body(&mut req, 65536).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut cfg = state.bucket_config(&bucket);
+                cfg.lock_days = v["lock_days"].as_u64().unwrap_or(0);
+                state.save_bucket_config(&bucket, &cfg);
+                return json(req, 200, serde_json::json!({"bucket": bucket, "lock_days": cfg.lock_days}));
+            }
+            let cfg = state.bucket_config(&bucket);
+            return json(req, 200, serde_json::json!({"bucket": bucket, "lock_days": cfg.lock_days}));
+        }
+        // legal-hold {key, hold}
+        let body = read_body(&mut req, 65536).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let key = v["key"].as_str().unwrap_or("").to_string();
+        let hold = v["hold"].as_bool().unwrap_or(true);
+        match state.latest_meta(&bucket, &key, None) {
+            Some(mut m) => {
+                m.legal_hold = hold;
+                let (_d, mp) = state.object_paths(&bucket, &key, &m.version_id);
+                let _ = fs::write(&mp, serde_json::to_string(&m).unwrap());
+                return json(req, 200, serde_json::json!({"bucket": bucket, "key": key, "legal_hold": hold}));
+            }
+            None => return err(req, 404, "object not found"),
+        }
+    }
     if seg == ["api", "admin", "scrub"] && method == Method::Post {
         if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
         let body = read_body(&mut req, 65536).unwrap_or_default();
@@ -1335,7 +1371,7 @@ fn handle(state: Arc<State>, mut req: Request) {
                     let mut latest: HashMap<String, u64> = HashMap::new();
                     for v in &versions { let x = latest.entry(v.key.clone()).or_insert(0); if v.seq > *x { *x = v.seq; } }
                     for v in versions {
-                        if v.modified < cutoff && latest.get(&v.key) != Some(&v.seq) {
+                        if v.modified < cutoff && latest.get(&v.key) != Some(&v.seq) && !is_locked(&v) {
                             let (d, mp) = state.object_paths(&name, &v.key, &v.version_id);
                             let _ = fs::remove_file(d); let _ = fs::remove_file(mp); expired += 1;
                         }
@@ -1636,6 +1672,9 @@ fn handle(state: Arc<State>, mut req: Request) {
             }
             Method::Delete => {
                 if !auth(&state, &req, Some(&bucket)).can_write() { return err(req, 403, "write required"); }
+                if let Some(m) = state.latest_meta(&bucket, &key, query.get("versionId").map(|v| v.as_str())) {
+                    if is_locked(&m) { return err(req, 403, "object locked (retention/legal hold)"); }
+                }
                 if let Some(version) = query.get("versionId") {
                     let (data_path, meta_path) = state.object_paths(&bucket, &key, version);
                     let existed = meta_path.exists();
