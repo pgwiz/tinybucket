@@ -1,6 +1,6 @@
 [package]
 name = "tinybucket"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "Custom minimal R2/S3-like backup storage service. Single Rust binary, low RAM."
 license = "MIT"
