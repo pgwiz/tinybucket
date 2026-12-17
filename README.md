@@ -8,7 +8,7 @@ Built so it can **temporarily swap in for Cloudflare R2**: existing S3 clients
 (boto3, aws-cli, rclone, OTA publish scripts) keep working by changing only the
 endpoint and keys.
 
-## Features (v0.2, phases 1-50)
+## Features (v0.2.3, phases 1-50 + public library)
 
 - Buckets, scoped access keys (read/write/readwrite), public-read toggle
 - **Object versioning** — enable/suspend, version ids, delete markers, list versions
@@ -18,6 +18,13 @@ endpoint and keys.
 - JSON API for the dashboard, own HMAC presigned URLs
 - Range GET, ETag = SHA-256, streaming I/O (never loads a whole file in RAM)
 - CORS for the browser dashboard
+- **Public visual library** — browse public buckets like a library at
+  `/library`, `/library/<bucket>/<folder>`, a browser visit to a public
+  bucket/folder URL, and the short Dukani shelf `/dukani`: folders,
+  latest release, every version grouped by platform (Android / Windows /
+  Linux / macOS), search + platform filter, download + copy link.
+  Private buckets/prefixes never appear; S3 clients still get XML and
+  exact object URLs still download. JSON: `GET /api/library[/<bucket>]`
 - Dashboard: buckets/objects/keys, multipart upload with progress,
   presigned download links, versioning/public toggles, live backend RAM
 - Virtual-host + path-style, Cache-Control, metadata, tagging, lifecycle,
@@ -81,6 +88,10 @@ JSON API (Bearer admin key or `X-Access-Key-Id`/`X-Access-Key-Secret`):
 
 ```
 GET    /healthz
+GET    /library                           public visual library (HTML)
+GET    /library/<bucket>/<folder>         browse a public bucket visually
+GET    /dukani[/<folder>]                 Dukani POS downloads shelf
+GET    /api/library[/<bucket>]?prefix=    public library JSON
 GET    /api/stats                         (admin)
 GET|POST /api/buckets                     (admin create)
 DELETE /api/buckets/:name?force=1         (admin)
