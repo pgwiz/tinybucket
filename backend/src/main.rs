@@ -756,6 +756,442 @@ fn quota_exceeded(state: &State, bucket: &str, req: &Request, query: &HashMap<St
     let used: u64 = state.list_objects(bucket, "").iter().map(|o| o.size).sum();
     used.saturating_add(incoming) > quota
 }
+// ---------- Public visual library ----------
+// Browser-facing shelf for public buckets/prefixes only. S3 clients keep
+// XML/downloads; browsers get folders, versions and platforms visually:
+//   GET /library                 public bucket index
+//   GET /library/<bucket>/<dir>  browse one public bucket
+//   GET /dukani[/<dir>]          alias for the dukani-pos-ota bucket
+//   GET /<bucket>/<dir>/         same, when Accept: text/html
+//   GET /api/library[/<bucket>]  public JSON (folders/files/versions)
+fn fmt_bytes(n: u64) -> String {
+    if n < 1024 { format!("{} B", n) }
+    else if n < 1_048_576 { format!("{:.1} KB", n as f64 / 1024.0) }
+    else if n < 1_073_741_824 { format!("{:.1} MB", n as f64 / 1_048_576.0) }
+    else { format!("{:.2} GB", n as f64 / 1_073_741_824.0) }
+}
+fn encode_path(path: &str) -> String {
+    path.split('/').map(|s| url_encode(s)).collect::<Vec<_>>().join("/")
+}
+fn detect_version(key: &str) -> Option<String> {
+    let b = key.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let start = i;
+            let mut parts = 0;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                if b[i] == b'.' { parts += 1; }
+                i += 1;
+            }
+            let cand = key[start..i].trim_end_matches('.');
+            if parts >= 2 && cand.split('.').count() >= 3
+                && cand.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+                return Some(cand.to_string());
+            }
+        } else { i += 1; }
+    }
+    None
+}
+fn version_key(v: &str) -> Vec<u64> {
+    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+fn platform_for(key: &str) -> &'static str {
+    let k = key.to_ascii_lowercase();
+    if k.starts_with("mobile/") || k.contains("/mobile/") || k.ends_with(".apk") || k.ends_with(".aab") {
+        "Android"
+    } else if k.contains("macos") || k.contains("darwin") || k.ends_with(".dmg") || k.ends_with(".pkg") {
+        "macOS"
+    } else if k.contains("linux") || k.ends_with(".deb") || k.ends_with(".rpm")
+        || k.ends_with(".appimage") || k.ends_with(".snap") || k.ends_with(".flatpak") {
+        "Linux"
+    } else if k.starts_with("desktop/") || k.ends_with(".exe") || k.ends_with(".msi") {
+        "Windows"
+    } else if k.contains("backend") || k.contains("server") {
+        "Backend"
+    } else { "Files" }
+}
+fn platform_order(p: &str) -> usize {
+    match p { "Android" => 0, "Windows" => 1, "Linux" => 2, "macOS" => 3, "Backend" => 4, _ => 5 }
+}
+fn platform_mark(p: &str) -> &'static str {
+    match p {
+        "Android" => "AND", "Windows" => "WIN", "Linux" => "LIN",
+        "macOS" => "MAC", "Backend" => "SRV", _ => "FILE",
+    }
+}
+fn visible_objects(state: &State, bucket: &str, prefix: &str) -> Vec<ObjectMeta> {
+    state.list_objects(bucket, prefix).into_iter()
+        .filter(|o| public_allowed(state, bucket, &o.key)).collect()
+}
+fn bucket_is_public(state: &State, bucket: &str) -> bool {
+    let cfg = state.bucket_config(bucket);
+    cfg.public_read || !cfg.public_prefixes.is_empty()
+}
+fn public_bucket_names(state: &State) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if valid_bucket(&name) && bucket_is_public(state, &name)
+                    && !visible_objects(state, &name, "").is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+fn pretty_bucket(bucket: &str) -> String {
+    if bucket == "dukani-pos-ota" { return "Dukani POS".to_string(); }
+    bucket.split('-').map(|w| {
+        let mut c = w.chars();
+        match c.next() { Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(), None => String::new() }
+    }).collect::<Vec<_>>().join(" ")
+}
+fn html_resp(req: Request, status: u16, body: String) {
+    let head = req.method() == &Method::Head;
+    let len = body.len();
+    let mut resp = Response::from_string(if head { String::new() } else { body })
+        .with_status_code(StatusCode(status));
+    for h in cors_headers(&req) { resp.add_header(h); }
+    for (k, v) in [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "public, max-age=60"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Content-Security-Policy",
+         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; frame-ancestors 'none'"),
+    ] {
+        resp.add_header(Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap());
+    }
+    resp.add_header(Header::from_bytes(&b"Content-Length"[..], len.to_string().as_bytes()).unwrap());
+    let _ = req.respond(resp);
+}
+const LIBRARY_CSS: &str = r#"
+:root{--ink:#0f0f0f;--surface:#171717;--elev:#202020;--border:#2c2c2c;--text:#f5f5f4;--muted:#a8a29e;--red:#c62032;--bright:#e03144}
+*{box-sizing:border-box}body{margin:0;background:var(--ink);color:var(--text);font-family:ui-sans-system,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:inherit;text-decoration:none}header{border-top:5px solid var(--red);background:var(--surface);border-bottom:1px solid var(--border);padding:22px 24px}
+.wrap{max-width:1180px;margin:0 auto}.brand{display:flex;gap:14px;align-items:center}.mark{width:52px;height:52px;border:2px solid var(--bright);display:grid;place-items:center;font-weight:800;color:var(--bright);background:var(--elev)}
+h1{margin:0;font-size:clamp(26px,5vw,42px);letter-spacing:-.02em}.sub{color:var(--muted);margin:5px 0 0;line-height:1.45}
+.stats{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}.stat{background:var(--elev);border:1px solid var(--border);padding:10px 14px;min-width:118px}.stat b{display:block;font-size:20px}.stat span{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+main{max-width:1180px;margin:0 auto;padding:20px 24px 42px}.crumbs{display:flex;gap:8px;flex-wrap:wrap;color:var(--muted);margin-bottom:16px}.crumbs a{color:var(--text);border-bottom:2px solid var(--red)}
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 20px}.toolbar input{flex:1 1 260px;min-height:46px;background:var(--surface);border:1px solid var(--border);color:var(--text);padding:11px 13px;font-size:15px}
+.chip{min-height:46px;border:1px solid var(--border);background:var(--surface);color:var(--text);padding:10px 14px;cursor:pointer}.chip.on{background:var(--red);border-color:var(--red);color:#fff;font-weight:700}
+h2{font-size:21px;margin:28px 0 12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:12px}
+.card{background:var(--surface);border:1px solid var(--border);padding:16px;display:flex;flex-direction:column;gap:9px;min-height:150px}.card:hover{border-color:#57534e}
+.card .top{display:flex;justify-content:space-between;gap:10px;align-items:start}.badge{font-size:11px;font-weight:800;letter-spacing:.07em;color:#fff;background:var(--red);padding:5px 7px;white-space:nowrap}.badge.grey{background:#44403c}
+.name{font-weight:700;overflow-wrap:anywhere;line-height:1.35}.meta{color:var(--muted);font-size:13px;line-height:1.5;overflow-wrap:anywhere}.actions{margin-top:auto;display:flex;gap:8px;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;min-height:42px;padding:9px 13px;border:1px solid var(--border);background:var(--elev);font-weight:650}.btn.primary{background:var(--red);border-color:var(--red);color:#fff}.btn:hover{border-color:var(--muted)}
+.folder .mark{width:46px;height:46px}.version{border-left:4px solid var(--red);padding-left:13px}.empty{border:1px dashed var(--border);padding:24px;color:var(--muted);background:var(--surface)}
+table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)}th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}td .meta{font-size:12px}
+footer{max-width:1180px;margin:0 auto;padding:0 24px 34px;color:var(--muted);font-size:13px;line-height:1.6}.hidden{display:none!important}
+@media(max-width:640px){header{padding:18px 14px}main{padding:16px 14px 34px}footer{padding:0 14px 28px}.stat{flex:1 1 42%}th:nth-child(3),td:nth-child(3){display:none}}
+"#;
+const LIBRARY_JS: &str = r#"
+const q=document.getElementById('q');let platform='All';
+function apply(){const needle=(q.value||'').toLowerCase();document.querySelectorAll('[data-search]').forEach(el=>{
+ const okText=el.dataset.search.toLowerCase().includes(needle);
+ const okPlatform=platform==='All'||el.dataset.platform===platform||el.dataset.platform==='All';
+ el.classList.toggle('hidden',!(okText&&okPlatform));});
+ document.querySelectorAll('[data-section]').forEach(sec=>{
+  const any=[...sec.querySelectorAll('[data-search]')].some(el=>!el.classList.contains('hidden'));
+  sec.classList.toggle('hidden',!any);});}
+q.addEventListener('input',apply);
+document.querySelectorAll('[data-filter]').forEach(btn=>btn.addEventListener('click',()=>{
+ platform=btn.dataset.filter;document.querySelectorAll('[data-filter]').forEach(b=>b.classList.toggle('on',b===btn));apply();}));
+document.querySelectorAll('[data-copy]').forEach(btn=>btn.addEventListener('click',async()=>{
+ try{await navigator.clipboard.writeText(new URL(btn.dataset.copy,location.href).href);btn.textContent='Copied';}
+ catch(e){btn.textContent='Copy failed';}setTimeout(()=>btn.textContent='Copy link',1600);}));
+"#;
+fn library_page(title: &str, subtitle: &str, stats: &[(String, String)], body: &str) -> String {
+    let mut stats_html = String::new();
+    for (v, l) in stats {
+        stats_html.push_str(&format!("<div class=\"stat\"><b>{}</b><span>{}</span></div>",
+            xml_escape(v), xml_escape(l)));
+    }
+    format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>{} - TinyBucket Library</title><meta name=\"description\" content=\"{}\">\
+<style>{}</style></head><body><header><div class=\"wrap\"><div class=\"brand\">\
+<div class=\"mark\">TB</div><div><h1>{}</h1><p class=\"sub\">{}</p></div></div>\
+<div class=\"stats\">{}</div></div></header><main>{}</main>\
+<footer>TinyBucket public library. Only public buckets and public prefixes are shown. \
+Downloads use the same public object URLs as the S3 API; version.json manifests stay machine-readable.</footer>\
+<script>{}</script></body></html>",
+        xml_escape(title), xml_escape(subtitle), LIBRARY_CSS,
+        xml_escape(title), xml_escape(subtitle), stats_html, body, LIBRARY_JS)
+}
+fn library_index(state: &State, req: Request) {
+    let names = public_bucket_names(state);
+    let mut cards = String::new();
+    let mut total_objects = 0usize;
+    let mut total_bytes = 0u64;
+    // Dukani gets its short public shelf first when present.
+    if names.iter().any(|n| n == "dukani-pos-ota") {
+        let objs = visible_objects(state, "dukani-pos-ota", "");
+        let latest = objs.iter().filter_map(|o| detect_version(&o.key))
+            .max_by(|a, b| version_key(a).cmp(&version_key(b))).unwrap_or_default();
+        cards.push_str(&format!("<article class=\"card\" data-search=\"dukani pos android windows linux macos\" data-platform=\"All\">\
+<div class=\"top\"><span class=\"badge\">DUKANI</span><span class=\"badge grey\">v{}</span></div>\
+<div class=\"name\">Dukani POS downloads</div><div class=\"meta\">Browse versions and platforms visually: Android, Windows, Linux and macOS.</div>\
+<div class=\"actions\"><a class=\"btn primary\" href=\"/dukani\">Open /dukani</a></div></article>",
+            xml_escape(&latest)));
+    }
+    for name in &names {
+        let objs = visible_objects(state, name, "");
+        total_objects += objs.len();
+        total_bytes += objs.iter().map(|o| o.size).sum::<u64>();
+        let mut platforms: Vec<&str> = objs.iter().map(|o| platform_for(&o.key)).collect();
+        platforms.sort_by_key(|p| platform_order(p)); platforms.dedup();
+        cards.push_str(&format!("<article class=\"card\" data-search=\"{} {}\" data-platform=\"All\">\
+<div class=\"top\"><span class=\"badge grey\">PUBLIC BUCKET</span></div>\
+<div class=\"name\">{}</div><div class=\"meta\">{} - {} objects - {}<br>{}</div>\
+<div class=\"actions\"><a class=\"btn primary\" href=\"/library/{}/\">Browse library</a>\
+<a class=\"btn\" href=\"/{}/\">Bucket URL</a></div></article>",
+            xml_escape(name), xml_escape(&platforms.join(" ")), xml_escape(&pretty_bucket(name)),
+            xml_escape(name), objs.len(), fmt_bytes(objs.iter().map(|o| o.size).sum()),
+            xml_escape(&platforms.join(" / ")), encode_path(name), encode_path(name)));
+    }
+    if cards.is_empty() {
+        cards = "<div class=\"empty\">No public buckets yet. Mark a bucket public-read, or publish a public prefix, and it will appear here.</div>".to_string();
+    }
+    let body = format!("<nav class=\"crumbs\"><a href=\"/library\">Library</a><span>/</span><span>Public shelves</span></nav>\
+<div class=\"toolbar\"><input id=\"q\" type=\"search\" placeholder=\"Search public shelves, versions, platforms...\" aria-label=\"Search library\"></div>\
+<section data-section><h2>Public shelves</h2><div class=\"grid\">{}</div></section>", cards);
+    let stats = vec![
+        (names.len().to_string(), "public buckets".to_string()),
+        (total_objects.to_string(), "public objects".to_string()),
+        (fmt_bytes(total_bytes), "stored".to_string()),
+    ];
+    html_resp(req, 200, library_page("TinyBucket Library",
+        "Visually browse public buckets like a library - folders, versions, platforms and downloads.",
+        &stats, &body));
+}
+fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
+                  base_path: &str, object_base: &str, title_override: Option<&str>) {
+    if !valid_bucket(bucket) || !state.bucket_dir(bucket).is_dir() || !bucket_is_public(state, bucket) {
+        let body = "<div class=\"empty\">This public shelf was not found. It may be private, renamed, or not published yet.</div>\
+<p><a class=\"btn\" href=\"/library\">Back to library</a></p>".to_string();
+        return html_resp(req, 404, library_page("Shelf not found", "TinyBucket public library", &[], &body));
+    }
+    let prefix = if prefix.is_empty() || prefix.ends_with('/') {
+        prefix.to_string()
+    } else { format!("{}/", prefix) };
+    let objects = visible_objects(state, bucket, &prefix);
+    if !prefix.is_empty() && objects.is_empty() {
+        let body = format!("<div class=\"empty\">Nothing public under <b>{}</b> in {}.</div>\
+<p><a class=\"btn\" href=\"{}\">Back to shelf</a></p>",
+            xml_escape(&prefix), xml_escape(bucket),
+            if base_path.is_empty() { "/".to_string() } else { format!("{}/", base_path) });
+        return html_resp(req, 404, library_page("Folder not found", "TinyBucket public library", &[], &body));
+    }
+    let title = title_override.map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{} Library", pretty_bucket(bucket)));
+    let total_bytes: u64 = objects.iter().map(|o| o.size).sum();
+    let mut versions: Vec<String> = objects.iter().filter_map(|o| detect_version(&o.key)).collect();
+    versions.sort_by(|a, b| version_key(b).cmp(&version_key(a))); versions.dedup();
+    let latest_version = versions.first().cloned().unwrap_or_default();
+
+    // Immediate folders + files under this prefix.
+    let mut folders: Vec<String> = Vec::new();
+    let mut immediate: Vec<&ObjectMeta> = Vec::new();
+    for o in &objects {
+        let rest = &o.key[prefix.len()..];
+        if let Some((folder, _)) = rest.split_once('/') {
+            let f = format!("{}{}/", prefix, folder);
+            if !folders.contains(&f) { folders.push(f); }
+        } else { immediate.push(o); }
+    }
+    folders.sort();
+
+    let folder_link = |folder: &str| -> String {
+        if base_path.is_empty() { format!("/{}", encode_path(folder)) }
+        else { format!("{}/{}", base_path, encode_path(folder)) }
+    };
+    let object_link = |key: &str| -> String {
+        if object_base.is_empty() { format!("/{}", encode_path(key)) }
+        else { format!("{}/{}", object_base, encode_path(key)) }
+    };
+
+    // Breadcrumbs
+    let root_href = if base_path.is_empty() { "/".to_string() } else { format!("{}/", base_path) };
+    let mut crumbs = format!("<nav class=\"crumbs\"><a href=\"/library\">Library</a><span>/</span><a href=\"{}\">{}</a>",
+        root_href, xml_escape(&pretty_bucket(bucket)));
+    let mut acc = String::new();
+    for part in prefix.trim_end_matches('/').split('/').filter(|s| !s.is_empty()) {
+        acc.push_str(part); acc.push('/');
+        crumbs.push_str(&format!("<span>/</span><a href=\"{}\">{}</a>",
+            folder_link(&acc), xml_escape(part)));
+    }
+    crumbs.push_str("</nav>");
+
+    // Platform filter chips
+    let mut platforms: Vec<&str> = objects.iter().map(|o| platform_for(&o.key)).collect();
+    platforms.sort_by_key(|p| platform_order(p)); platforms.dedup();
+    let mut chips = "<button class=\"chip on\" data-filter=\"All\">All platforms</button>".to_string();
+    for p in &platforms {
+        chips.push_str(&format!("<button class=\"chip\" data-filter=\"{}\">{}</button>", p, p));
+    }
+
+    let card_for = |o: &ObjectMeta, badge: &str| -> String {
+        let platform = platform_for(&o.key);
+        let file = o.key.rsplit('/').next().unwrap_or(&o.key);
+        let version = detect_version(&o.key).unwrap_or_else(|| "latest".to_string());
+        format!("<article class=\"card\" data-search=\"{} {} {} {}\" data-platform=\"{}\">\
+<div class=\"top\"><span class=\"badge\">{}</span><span class=\"badge grey\">{}</span></div>\
+<div class=\"name\">{}</div><div class=\"meta\">{}</div>\
+<div class=\"meta\">{} - {} - updated {}</div>\
+<div class=\"actions\"><a class=\"btn primary\" href=\"{}\" download>Download</a>\
+<button class=\"btn\" data-copy=\"{}\">Copy link</button></div></article>",
+            xml_escape(&o.key), platform, xml_escape(&version), xml_escape(file), platform,
+            platform_mark(platform), xml_escape(badge), xml_escape(file), xml_escape(&o.key),
+            fmt_bytes(o.size), xml_escape(&o.content_type), &iso8601(o.modified)[..10],
+            object_link(&o.key), object_link(&o.key))
+    };
+
+    let mut body = String::new();
+    body.push_str(&crumbs);
+    body.push_str(&format!("<div class=\"toolbar\"><input id=\"q\" type=\"search\" placeholder=\"Search versions, platforms, files...\" aria-label=\"Search this shelf\">{}</div>", chips));
+
+    // Latest release shelf first.
+    if !latest_version.is_empty() {
+        let mut latest: Vec<&ObjectMeta> = objects.iter()
+            .filter(|o| detect_version(&o.key).as_deref() == Some(latest_version.as_str()))
+            .filter(|o| !o.key.ends_with("version.json"))
+            .collect();
+        latest.sort_by_key(|o| (platform_order(platform_for(&o.key)), o.key.clone()));
+        if !latest.is_empty() {
+            body.push_str(&format!("<section data-section><h2>Latest release - v{}</h2><div class=\"grid\">",
+                xml_escape(&latest_version)));
+            for o in latest { body.push_str(&card_for(o, &format!("v{}", latest_version))); }
+            body.push_str("</div></section>");
+        }
+    }
+
+    // Folders
+    if !folders.is_empty() {
+        body.push_str("<section data-section><h2>Folders</h2><div class=\"grid\">");
+        for folder in &folders {
+            let name = folder.trim_end_matches('/').rsplit('/').next().unwrap_or(folder);
+            let inside: Vec<&ObjectMeta> = objects.iter().filter(|o| o.key.starts_with(folder.as_str())).collect();
+            let bytes: u64 = inside.iter().map(|o| o.size).sum();
+            let platform = platform_for(folder);
+            body.push_str(&format!("<article class=\"card folder\" data-search=\"{} {} folder\" data-platform=\"{}\">\
+<div class=\"top\"><span class=\"mark\">{}</span><span class=\"badge grey\">FOLDER</span></div>\
+<div class=\"name\">{}</div><div class=\"meta\">{}</div><div class=\"meta\">{} objects - {}</div>\
+<div class=\"actions\"><a class=\"btn primary\" href=\"{}\">Open folder</a></div></article>",
+                xml_escape(folder), platform, platform, platform_mark(platform),
+                xml_escape(name), xml_escape(folder), inside.len(), fmt_bytes(bytes),
+                folder_link(folder)));
+        }
+        body.push_str("</div></section>");
+    }
+
+    // Every version, newest first, grouped by platform inside the version.
+    for version in &versions {
+        let mut items: Vec<&ObjectMeta> = objects.iter()
+            .filter(|o| detect_version(&o.key).as_deref() == Some(version.as_str()))
+            .filter(|o| !o.key.ends_with("version.json"))
+            .collect();
+        if items.is_empty() { continue; }
+        items.sort_by_key(|o| (platform_order(platform_for(&o.key)), o.key.clone()));
+        body.push_str(&format!("<section data-section><h2 class=\"version\">Version {}{}</h2><div class=\"grid\">",
+            xml_escape(version),
+            if version == &latest_version { " - latest" } else { "" }));
+        for o in items { body.push_str(&card_for(o, &format!("v{}", version))); }
+        body.push_str("</div></section>");
+    }
+
+    // All files under this prefix (manifests, latest pointers, everything).
+    body.push_str("<section data-section><h2>All files</h2>");
+    if objects.is_empty() {
+        body.push_str("<div class=\"empty\">This public shelf is empty.</div>");
+    } else {
+        body.push_str("<table><thead><tr><th>File</th><th>Platform</th><th>Size</th><th>Updated</th><th></th></tr></thead><tbody>");
+        let mut sorted: Vec<&ObjectMeta> = objects.iter().collect();
+        sorted.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.key.cmp(&b.key)));
+        for o in sorted {
+            let platform = platform_for(&o.key);
+            let version = detect_version(&o.key).unwrap_or_else(|| "latest".to_string());
+            body.push_str(&format!("<tr data-search=\"{} {} {}\" data-platform=\"{}\">\
+<td><div class=\"name\">{}</div><div class=\"meta\">{}</div></td><td>{}<div class=\"meta\">v{}</div></td>\
+<td>{}</td><td>{}</td><td><a class=\"btn\" href=\"{}\" download>Download</a></td></tr>",
+                xml_escape(&o.key), platform, xml_escape(&version), platform,
+                xml_escape(o.key.rsplit('/').next().unwrap_or(&o.key)), xml_escape(&o.key),
+                platform, xml_escape(&version), fmt_bytes(o.size), &iso8601(o.modified)[..10],
+                object_link(&o.key)));
+        }
+        body.push_str("</tbody></table>");
+    }
+    body.push_str("</section>");
+    let _ = immediate;
+
+    let subtitle = if prefix.is_empty() {
+        format!("{} - browse folders, versions and platforms. Public downloads, no login.", bucket)
+    } else {
+        format!("{} / {} - public downloads, no login.", bucket, prefix)
+    };
+    let stats = vec![
+        (if latest_version.is_empty() { "-".to_string() } else { format!("v{}", latest_version) },
+         "latest version".to_string()),
+        (objects.len().to_string(), "files here".to_string()),
+        (folders.len().to_string(), "folders".to_string()),
+        (fmt_bytes(total_bytes), "stored here".to_string()),
+    ];
+    html_resp(req, 200, library_page(&title, &subtitle, &stats, &body));
+}
+fn library_json(state: &State, req: Request, bucket: Option<&str>, prefix: &str) {
+    if let Some(bucket) = bucket {
+        if !valid_bucket(bucket) || !state.bucket_dir(bucket).is_dir() || !bucket_is_public(state, bucket) {
+            return err(req, 404, "public shelf not found");
+        }
+        let prefix = if prefix.is_empty() || prefix.ends_with('/') {
+            prefix.to_string()
+        } else { format!("{}/", prefix) };
+        let objects = visible_objects(state, bucket, &prefix);
+        let mut folders: Vec<String> = Vec::new();
+        for o in &objects {
+            let rest = &o.key[prefix.len()..];
+            if let Some((folder, _)) = rest.split_once('/') {
+                let f = format!("{}{}/", prefix, folder);
+                if !folders.contains(&f) { folders.push(f); }
+            }
+        }
+        folders.sort();
+        let files: Vec<serde_json::Value> = objects.iter().map(|o| serde_json::json!({
+            "key": o.key, "size": o.size, "etag": o.etag,
+            "content_type": o.content_type, "modified": o.modified,
+            "platform": platform_for(&o.key),
+            "version": detect_version(&o.key),
+            "url": format!("/{}/{}", bucket, encode_path(&o.key)),
+        })).collect();
+        let mut versions: Vec<String> = objects.iter().filter_map(|o| detect_version(&o.key)).collect();
+        versions.sort_by(|a, b| version_key(b).cmp(&version_key(a))); versions.dedup();
+        return json(req, 200, serde_json::json!({
+            "bucket": bucket, "prefix": prefix, "folders": folders,
+            "versions": versions, "latest_version": versions.first(),
+            "library_url": format!("/library/{}/{}", bucket, encode_path(&prefix)),
+            "files": files,
+        }));
+    }
+    let buckets: Vec<serde_json::Value> = public_bucket_names(state).iter().map(|name| {
+        let objs = visible_objects(state, name, "");
+        let mut versions: Vec<String> = objs.iter().filter_map(|o| detect_version(&o.key)).collect();
+        versions.sort_by(|a, b| version_key(b).cmp(&version_key(a))); versions.dedup();
+        serde_json::json!({
+            "bucket": name, "objects": objs.len(),
+            "bytes": objs.iter().map(|o| o.size).sum::<u64>(),
+            "latest_version": versions.first(),
+            "library_url": format!("/library/{}/", name),
+            "alias_url": if name == "dukani-pos-ota" { Some("/dukani") } else { None },
+        })
+    }).collect();
+    json(req, 200, serde_json::json!({"library": "/library", "dukani": "/dukani", "buckets": buckets}));
+}
+
 fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
              query: HashMap<String, String>, path_raw: String) {
     let method = req.method().clone();
@@ -1209,11 +1645,16 @@ fn handle(state: Arc<State>, mut req: Request) {
     let path = url_decode(&path_raw);
     let mut seg: Vec<String> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
     // Phase 20: virtual-host-style bucket.host/key (path-style still works).
-    if seg.first().map(|s| s.as_str()) != Some("api") && seg.first().map(|s| s.as_str()) != Some("setup") {
-        if let Some(b) = header(&req, "Host").and_then(|h| vhost_bucket(&h, &state.cfg.public_host)) {
-            if seg.first() != Some(&b) { seg.insert(0, b); }
+    // Reserved library paths stay path-style even on a bucket host.
+    let vhost = header(&req, "Host").and_then(|h| vhost_bucket(&h, &state.cfg.public_host));
+    if !matches!(seg.first().map(|s| s.as_str()), Some("api") | Some("setup") | Some("library") | Some("dukani")) {
+        if let Some(b) = &vhost {
+            if seg.first() != Some(b) { seg.insert(0, b.clone()); }
         }
     }
+    let wants_html = header(&req, "Accept")
+        .map(|v| v.to_ascii_lowercase().contains("text/html")).unwrap_or(false);
+    let browser_get = wants_html && matches!(method, Method::Get | Method::Head);
 
     let key_id = request_key_id(&req, &query);
     if let Some(id) = &key_id {
@@ -1235,6 +1676,10 @@ fn handle(state: Arc<State>, mut req: Request) {
     if seg.is_empty() && (header(&req, "Authorization").map(|v| v.starts_with("AWS4")).unwrap_or(false)
         || query.contains_key("X-Amz-Algorithm")) {
         return handle_s3(state, req, seg, query, path_raw);
+    }
+    // Browser root = public library; curl/API root stays JSON below.
+    if seg.is_empty() && browser_get {
+        return library_index(&state, req);
     }
     // Health / root
     if seg.is_empty() || seg == ["healthz"] {
@@ -1292,6 +1737,68 @@ fn handle(state: Arc<State>, mut req: Request) {
             "one_time_url": format!("https://{}/setup/{}", domain, token),
             "expires_in_hours": 24, "deleted_after_first_download": true
         }));
+    }
+    // Public visual library (GET/HEAD only; writes still go to S3/API).
+    if matches!(method, Method::Get | Method::Head) && seg.first().map(|s| s.as_str()) == Some("library") {
+        if seg.len() == 1 { return library_index(&state, req); }
+        let bucket = seg[1].clone();
+        let prefix = seg[2..].join("/");
+        let base = format!("/library/{}", bucket);
+        let object_base = format!("/{}", bucket);
+        return library_browse(&state, req, &bucket, &prefix, &base, &object_base, None);
+    }
+    if matches!(method, Method::Get | Method::Head) && seg.first().map(|s| s.as_str()) == Some("dukani") {
+        // Short public shelf for Dukani POS downloads.
+        let bucket = if state.bucket_dir("dukani-pos-ota").is_dir() {
+            "dukani-pos-ota"
+        } else { "dukani" };
+        let prefix = seg[1..].join("/");
+        return library_browse(&state, req, bucket, &prefix, "/dukani",
+            &format!("/{}", bucket), Some("Dukani POS Library"));
+    }
+    if method == Method::Get && seg.first().map(|s| s.as_str()) == Some("api")
+        && seg.get(1).map(|s| s.as_str()) == Some("library") {
+        let prefix = query.get("prefix").cloned().unwrap_or_default();
+        return library_json(&state, req, seg.get(2).map(|s| s.as_str()), &prefix);
+    }
+    // Browser visit to a public bucket/folder URL = library shelf.
+    // Exact object URLs still download; S3 query/auth requests still get XML.
+    if browser_get && !seg.is_empty() && seg[0] != "api" && seg[0] != "setup"
+        && seg[0] != "healthz"
+        && !query.contains_key("list-type") && !query.contains_key("prefix")
+        && !query.contains_key("delimiter") && !query.contains_key("versionId")
+        && !query.contains_key("X-Amz-Algorithm")
+        && !header(&req, "Authorization").map(|v| v.starts_with("AWS4")).unwrap_or(false)
+    {
+        let bucket = seg[0].clone();
+        let key = seg[1..].join("/");
+        if valid_bucket(&bucket) && state.bucket_dir(&bucket).is_dir()
+            && !bucket_is_public(&state, &bucket)
+            && (key.is_empty() || path_raw.ends_with('/'))
+        {
+            // Browser folder visit to a private bucket: plain 404, no listing.
+            return library_browse(&state, req, &bucket, &key, "", "", None);
+        }
+        if valid_bucket(&bucket) && state.bucket_dir(&bucket).is_dir()
+            && bucket_is_public(&state, &bucket)
+        {
+            let exact_object = !key.is_empty() && !path_raw.ends_with('/')
+                && state.latest_meta(&bucket, &key, None)
+                    .map(|m| !m.delete_marker).unwrap_or(false);
+            let prefix = if key.is_empty() { String::new() }
+                else { format!("{}/", key.trim_end_matches('/')) };
+            let is_folder = key.is_empty()
+                || !visible_objects(&state, &bucket, &prefix).is_empty();
+            if !exact_object && is_folder {
+                let is_vhost = vhost.as_deref() == Some(bucket.as_str());
+                let base = if is_vhost { String::new() } else { format!("/{}", bucket) };
+                let object_base = if is_vhost { String::new() } else { format!("/{}", bucket) };
+                let title = if bucket == "dukani-pos-ota" {
+                    Some("Dukani POS Library")
+                } else { None };
+                return library_browse(&state, req, &bucket, &prefix, &base, &object_base, title);
+            }
+        }
     }
     if !seg.is_empty() && seg[0] != "api" {
         return handle_s3(state, req, seg, query, path_raw);
@@ -2235,6 +2742,19 @@ mod tests {
         assert_eq!(k.generation, 1);
         let a = AdminKeyState::default();
         assert!(!a.flagged && a.generation == 1 && a.key.is_empty());
+    }
+    #[test]
+    fn library_version_and_platform() {
+        assert_eq!(detect_version("mobile/dukani-pos-2.0.28.apk").as_deref(), Some("2.0.28"));
+        assert_eq!(detect_version("desktop/Dukani POS_2.0.26_x64-setup.exe").as_deref(), Some("2.0.26"));
+        assert_eq!(detect_version("mobile/dukani-pos-latest.apk"), None);
+        assert!(version_key("2.0.28") > version_key("2.0.9"));
+        assert_eq!(platform_for("mobile/dukani-pos-2.0.28.apk"), "Android");
+        assert_eq!(platform_for("desktop/Dukani POS_2.0.28_x64-setup.exe"), "Windows");
+        assert_eq!(platform_for("desktop/linux/dukani-pos-latest.deb"), "Linux");
+        assert_eq!(platform_for("desktop/macos/dukani-pos-latest.dmg"), "macOS");
+        assert_eq!(encode_path("desktop/Dukani POS_2.0.28_x64-setup.exe"),
+            "desktop/Dukani%20POS_2.0.28_x64-setup.exe");
     }
     #[test]
     fn hash_known() {

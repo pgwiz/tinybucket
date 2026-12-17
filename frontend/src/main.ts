@@ -55,7 +55,7 @@ document.querySelector('#app')!.innerHTML = `
       <path class="bucket-rim" d="M8 14 Q32 6 56 14 Q32 22 8 14Z"/>
       <circle class="drop" cx="32" cy="38" r="5"/>
     </svg>
-    <div><h1>TinyBucket</h1><p>Custom backup storage · Rust binary · ~3 MB RAM · v0.2</p></div>
+    <div><h1>TinyBucket</h1><p>Custom backup storage · Rust binary · ~3 MB RAM · v0.2.3</p></div>
   </div>
   <div class="health"><span id="dot"></span><span id="health-text">not connected</span></div>
 </header>
@@ -84,6 +84,16 @@ document.querySelector('#app')!.innerHTML = `
 </section>
 
 <main>
+  <section class="card">
+    <div class="card-head"><h2>Public library</h2></div>
+    <p class="hint">Visually browse public buckets like a library — folders, versions and platforms, no login. Private buckets never appear.</p>
+    <div class="row">
+      <a class="primary-btn" id="open-library" href="https://bucket.pgwiz.cloud/library" target="_blank" rel="noopener">Open library</a>
+      <a class="primary-btn" id="open-dukani-library" href="https://bucket.pgwiz.cloud/dukani" target="_blank" rel="noopener">Dukani downloads</a>
+    </div>
+    <p class="hint mono" id="library-urls">/library · /dukani · /library/&lt;bucket&gt;/&lt;folder&gt;</p>
+  </section>
+
   <section class="card">
     <div class="card-head"><h2>Buckets</h2>
       <form id="new-bucket" class="inline"><input name="name" placeholder="new-bucket" required pattern="[a-z0-9-]{3,63}"/><button class="primary">Create</button></form>
@@ -663,4 +673,12 @@ $('#rotate-admin-key').addEventListener('click', async () => {
   prompt(`New admin key (generation ${r.generation}) — shown once, old key is dead. It is saved in this browser:`, r.admin_key);
   await renderAdminKeyStatus();
 });
+function syncLibraryLinks() {
+  const base = (store.endpoint || DEFAULT_ENDPOINT).replace(/\/$/, '');
+  ($('#open-library') as HTMLAnchorElement).href = `${base}/library`;
+  ($('#open-dukani-library') as HTMLAnchorElement).href = `${base}/dukani`;
+  $('#library-urls').textContent = `${base}/library · ${base}/dukani · ${base}/library/<bucket>/<folder>`;
+}
+syncLibraryLinks();
+$('#endpoint').addEventListener('change', syncLibraryLinks);
 if (store.endpoint && store.admin) $('#connect').dispatchEvent(new Event('click'));
