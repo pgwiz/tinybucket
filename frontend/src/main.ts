@@ -55,7 +55,7 @@ document.querySelector('#app')!.innerHTML = `
       <path class="bucket-rim" d="M8 14 Q32 6 56 14 Q32 22 8 14Z"/>
       <circle class="drop" cx="32" cy="38" r="5"/>
     </svg>
-    <div><h1>TinyBucket</h1><p>Custom backup storage · Rust binary · ~3 MB RAM · v0.2.3</p></div>
+    <div><h1>TinyBucket</h1><p>Custom backup storage · Rust binary · ~3 MB RAM · v0.2.4</p></div>
   </div>
   <div class="health"><span id="dot"></span><span id="health-text">not connected</span></div>
 </header>
@@ -89,9 +89,9 @@ document.querySelector('#app')!.innerHTML = `
     <p class="hint">Visually browse public buckets like a library — folders, versions and platforms, no login. Private buckets never appear.</p>
     <div class="row">
       <a class="primary-btn" id="open-library" href="https://bucket.pgwiz.cloud/library" target="_blank" rel="noopener">Open library</a>
-      <a class="primary-btn" id="open-dukani-library" href="https://bucket.pgwiz.cloud/dukani" target="_blank" rel="noopener">Dukani downloads</a>
+      <a class="primary-btn" id="open-dukani-library" href="https://dukani-pos-ota.bucket.pgwiz.cloud/" target="_blank" rel="noopener">Dukani public bucket</a>
     </div>
-    <p class="hint mono" id="library-urls">/library · /dukani · /library/&lt;bucket&gt;/&lt;folder&gt;</p>
+    <p class="hint mono" id="library-urls">https://dukani-pos-ota.bucket.pgwiz.cloud/ · /library · /dukani</p>
   </section>
 
   <section class="card">
@@ -676,8 +676,10 @@ $('#rotate-admin-key').addEventListener('click', async () => {
 function syncLibraryLinks() {
   const base = (store.endpoint || DEFAULT_ENDPOINT).replace(/\/$/, '');
   ($('#open-library') as HTMLAnchorElement).href = `${base}/library`;
-  ($('#open-dukani-library') as HTMLAnchorElement).href = `${base}/dukani`;
-  $('#library-urls').textContent = `${base}/library · ${base}/dukani · ${base}/library/<bucket>/<folder>`;
+  let dukani = `${base}/dukani`;
+  try { const u = new URL(base); dukani = `${u.protocol}//dukani-pos-ota.${u.host}/`; } catch {}
+  ($('#open-dukani-library') as HTMLAnchorElement).href = dukani;
+  $('#library-urls').textContent = `${dukani} · ${base}/library · ${base}/dukani`;
 }
 syncLibraryLinks();
 $('#endpoint').addEventListener('change', syncLibraryLinks);

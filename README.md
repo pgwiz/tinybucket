@@ -8,7 +8,7 @@ Built so it can **temporarily swap in for Cloudflare R2**: existing S3 clients
 (boto3, aws-cli, rclone, OTA publish scripts) keep working by changing only the
 endpoint and keys.
 
-## Features (v0.2.3, phases 1-50 + public library)
+## Features (v0.2.4, phases 1-50 + public library)
 
 - Buckets, scoped access keys (read/write/readwrite), public-read toggle
 - **Object versioning** — enable/suspend, version ids, delete markers, list versions
@@ -20,7 +20,9 @@ endpoint and keys.
 - CORS for the browser dashboard
 - **Public visual library** — browse public buckets like a library at
   `/library`, `/library/<bucket>/<folder>`, a browser visit to a public
-  bucket/folder URL, and the short Dukani shelf `/dukani`: folders,
+  bucket/folder URL, the short Dukani shelf `/dukani`, and each public
+  bucket's own address (e.g. `https://dukani-pos-ota.bucket.pgwiz.cloud/`
+  is the Dukani POS library root): folders,
   latest release, every version grouped by platform (Android / Windows /
   Linux / macOS), search + platform filter, download + copy link.
   Private buckets/prefixes never appear; S3 clients still get XML and
@@ -91,6 +93,7 @@ GET    /healthz
 GET    /library                           public visual library (HTML)
 GET    /library/<bucket>/<folder>         browse a public bucket visually
 GET    /dukani[/<folder>]                 Dukani POS downloads shelf
+GET    https://<bucket>.<host>/           that public bucket library root
 GET    /api/library[/<bucket>]?prefix=    public library JSON
 GET    /api/stats                         (admin)
 GET|POST /api/buckets                     (admin create)

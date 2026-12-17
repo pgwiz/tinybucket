@@ -814,12 +814,6 @@ fn platform_for(key: &str) -> &'static str {
 fn platform_order(p: &str) -> usize {
     match p { "Android" => 0, "Windows" => 1, "Linux" => 2, "macOS" => 3, "Backend" => 4, _ => 5 }
 }
-fn platform_mark(p: &str) -> &'static str {
-    match p {
-        "Android" => "AND", "Windows" => "WIN", "Linux" => "LIN",
-        "macOS" => "MAC", "Backend" => "SRV", _ => "FILE",
-    }
-}
 fn visible_objects(state: &State, bucket: &str, prefix: &str) -> Vec<ObjectMeta> {
     state.list_objects(bucket, prefix).into_iter()
         .filter(|o| public_allowed(state, bucket, &o.key)).collect()
@@ -851,6 +845,34 @@ fn pretty_bucket(bucket: &str) -> String {
         match c.next() { Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(), None => String::new() }
     }).collect::<Vec<_>>().join(" ")
 }
+fn public_bucket_url(state: &State, bucket: &str) -> String {
+    format!("https://{}.{}/", bucket, state.cfg.public_host)
+}
+fn platform_icon(p: &str) -> &'static str {
+    // Small inline SVG marks (no external assets, CSP img-src data: only).
+    match p {
+        "Android" => "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"6\" y=\"8\" width=\"12\" height=\"9\" rx=\"2\"/><path d=\"M8 8l-2-3M16 8l2-3M9 21v-4M15 21v-4\"/><circle cx=\"9.5\" cy=\"12\" r=\"1\"/><circle cx=\"14.5\" cy=\"12\" r=\"1\"/></svg>",
+        "Windows" => "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M4 5l7-1v7H4zM13 4l7-1v8h-7zM4 13h7v7l-7-1zM13 13h7v8l-7-1z\"/></svg>",
+        "Linux" => "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M7 21c0-5 2-8 5-8s5 3 5 8zM9.5 8h.01M14.5 8h.01\"/></svg>",
+        "macOS" => "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 7c1-2 3-3 5-3 0 2-1 4-3 5M7 8c-3 1-4 6-2 10 1 2 3 3 5 2 1 0 3 0 4 0 2 1 4 0 5-2 1-2 1-4 0-6-2-3-6-4-9-3z\"/></svg>",
+        "Folder" => "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/></svg>",
+        "Backend" => "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"6\" rx=\"1\"/><rect x=\"4\" y=\"14\" width=\"16\" height=\"6\" rx=\"1\"/><circle cx=\"8\" cy=\"7\" r=\"1\"/><circle cx=\"8\" cy=\"17\" r=\"1\"/></svg>",
+        _ => "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M7 3h7l4 4v14H7zM14 3v5h5\"/></svg>",
+    }
+}
+fn file_kind(key: &str) -> &'static str {
+    let k = key.to_ascii_lowercase();
+    if k.ends_with(".apk") || k.ends_with(".aab") { "Android app" }
+    else if k.ends_with(".exe") || k.ends_with(".msi") { "Windows installer" }
+    else if k.ends_with(".deb") { "Linux package (.deb)" }
+    else if k.ends_with(".rpm") { "Linux package (.rpm)" }
+    else if k.ends_with(".appimage") { "Linux AppImage" }
+    else if k.ends_with(".dmg") { "macOS disk image" }
+    else if k.ends_with(".zip") { "ZIP archive" }
+    else if k.ends_with("version.json") { "Update manifest" }
+    else if k.ends_with(".json") { "JSON file" }
+    else { "File" }
+}
 fn html_resp(req: Request, status: u16, body: String) {
     let head = req.method() == &Method::Head;
     let len = body.len();
@@ -871,24 +893,46 @@ fn html_resp(req: Request, status: u16, body: String) {
     let _ = req.respond(resp);
 }
 const LIBRARY_CSS: &str = r#"
-:root{--ink:#0f0f0f;--surface:#171717;--elev:#202020;--border:#2c2c2c;--text:#f5f5f4;--muted:#a8a29e;--red:#c62032;--bright:#e03144}
-*{box-sizing:border-box}body{margin:0;background:var(--ink);color:var(--text);font-family:ui-sans-system,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-a{color:inherit;text-decoration:none}header{border-top:5px solid var(--red);background:var(--surface);border-bottom:1px solid var(--border);padding:22px 24px}
-.wrap{max-width:1180px;margin:0 auto}.brand{display:flex;gap:14px;align-items:center}.mark{width:52px;height:52px;border:2px solid var(--bright);display:grid;place-items:center;font-weight:800;color:var(--bright);background:var(--elev)}
-h1{margin:0;font-size:clamp(26px,5vw,42px);letter-spacing:-.02em}.sub{color:var(--muted);margin:5px 0 0;line-height:1.45}
-.stats{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}.stat{background:var(--elev);border:1px solid var(--border);padding:10px 14px;min-width:118px}.stat b{display:block;font-size:20px}.stat span{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.07em}
-main{max-width:1180px;margin:0 auto;padding:20px 24px 42px}.crumbs{display:flex;gap:8px;flex-wrap:wrap;color:var(--muted);margin-bottom:16px}.crumbs a{color:var(--text);border-bottom:2px solid var(--red)}
-.toolbar{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 20px}.toolbar input{flex:1 1 260px;min-height:46px;background:var(--surface);border:1px solid var(--border);color:var(--text);padding:11px 13px;font-size:15px}
-.chip{min-height:46px;border:1px solid var(--border);background:var(--surface);color:var(--text);padding:10px 14px;cursor:pointer}.chip.on{background:var(--red);border-color:var(--red);color:#fff;font-weight:700}
-h2{font-size:21px;margin:28px 0 12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:12px}
-.card{background:var(--surface);border:1px solid var(--border);padding:16px;display:flex;flex-direction:column;gap:9px;min-height:150px}.card:hover{border-color:#57534e}
-.card .top{display:flex;justify-content:space-between;gap:10px;align-items:start}.badge{font-size:11px;font-weight:800;letter-spacing:.07em;color:#fff;background:var(--red);padding:5px 7px;white-space:nowrap}.badge.grey{background:#44403c}
-.name{font-weight:700;overflow-wrap:anywhere;line-height:1.35}.meta{color:var(--muted);font-size:13px;line-height:1.5;overflow-wrap:anywhere}.actions{margin-top:auto;display:flex;gap:8px;flex-wrap:wrap}
-.btn{display:inline-flex;align-items:center;min-height:42px;padding:9px 13px;border:1px solid var(--border);background:var(--elev);font-weight:650}.btn.primary{background:var(--red);border-color:var(--red);color:#fff}.btn:hover{border-color:var(--muted)}
-.folder .mark{width:46px;height:46px}.version{border-left:4px solid var(--red);padding-left:13px}.empty{border:1px dashed var(--border);padding:24px;color:var(--muted);background:var(--surface)}
-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)}th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}td .meta{font-size:12px}
-footer{max-width:1180px;margin:0 auto;padding:0 24px 34px;color:var(--muted);font-size:13px;line-height:1.6}.hidden{display:none!important}
-@media(max-width:640px){header{padding:18px 14px}main{padding:16px 14px 34px}footer{padding:0 14px 28px}.stat{flex:1 1 42%}th:nth-child(3),td:nth-child(3){display:none}}
+:root{--ink:#0d0d0d;--surface:#171717;--elev:#1f1f1f;--border:#2e2a2a;--text:#f5f5f4;--muted:#b8b2ae;--faint:#8a8480;--red:#c62032;--bright:#e03144;--radius:14px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(900px 420px at 85% -120px,rgba(198,32,50,.20),transparent 60%),var(--ink);color:var(--text);font-family:ui-sans-system,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}:focus-visible{outline:2px solid var(--bright);outline-offset:2px}
+.topbar{position:sticky;top:0;z-index:20;background:rgba(13,13,13,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+.topbar .wrap{display:flex;align-items:center;gap:12px;padding:10px 24px;max-width:1180px;margin:0 auto}
+.logo{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.01em;white-space:nowrap}
+.mark{flex:none;width:38px;height:38px;border:2px solid var(--bright);border-radius:10px;display:grid;place-items:center;font-weight:800;font-size:14px;color:var(--bright);background:rgba(198,32,50,.10)}
+.topnav{margin-left:auto;display:flex;gap:6px;flex-wrap:nowrap;white-space:nowrap}.topnav a{padding:8px 12px;border-radius:999px;color:var(--muted);font-size:14px;font-weight:600}.topnav a:hover{color:var(--text);background:var(--elev)}
+header{padding:30px 24px 6px}.wrap{max-width:1180px;margin:0 auto}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:var(--bright);border:1px solid rgba(224,49,68,.45);background:rgba(198,32,50,.10);padding:6px 10px;border-radius:999px}
+h1{margin:14px 0 0;font-size:clamp(30px,5vw,46px);letter-spacing:-.03em;line-height:1.05}.sub{color:var(--muted);margin:10px 0 0;line-height:1.55;max-width:720px}
+.stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}.stat{display:flex;align-items:baseline;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:8px 14px}.stat b{font-size:16px}.stat span{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+main{max-width:1180px;margin:0 auto;padding:14px 24px 42px}.crumbs{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:var(--faint);margin:8px 0 4px;font-size:14px}.crumbs a{color:var(--text);font-weight:600;border-bottom:2px solid var(--red)}
+.canonical{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:14px 0 0;background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--red);border-radius:var(--radius);padding:12px 14px}
+.canonical .lbl{font-size:11px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:var(--faint)}
+.canonical a{font-weight:700;overflow-wrap:anywhere}.canonical a:hover{color:var(--bright)}
+.toolbar{position:sticky;top:59px;z-index:15;display:flex;gap:8px;align-items:center;margin:16px 0 6px;padding:10px;background:rgba(23,23,23,.92);backdrop-filter:blur(10px);border:1px solid var(--border);border-radius:var(--radius)}
+.toolbar input{flex:1 1 220px;min-width:0;min-height:44px;background:var(--ink);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:10px 13px;font-size:15px}
+.chips{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding:2px}.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;min-height:44px;border:1px solid var(--border);border-radius:999px;background:var(--elev);color:var(--muted);padding:9px 15px;cursor:pointer;font-weight:650;font-size:14px}.chip:hover{color:var(--text)}.chip.on{background:var(--red);border-color:var(--red);color:#fff}
+.sec-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:30px 0 12px}h2{font-size:21px;margin:0;letter-spacing:-.01em}.sec-head .hint{color:var(--faint);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(262px,1fr));gap:12px}
+.card{background:linear-gradient(180deg,var(--elev),var(--surface));border:1px solid var(--border);border-radius:var(--radius);padding:16px;display:flex;flex-direction:column;gap:9px;transition:border-color .15s,transform .15s}
+.card:hover{border-color:#4a4343;transform:translateY(-2px)}
+.card .top{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.picon{flex:none;width:44px;height:44px;border-radius:12px;display:grid;place-items:center;background:rgba(198,32,50,.13);color:var(--bright)}
+.picon svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.badge{font-size:11px;font-weight:800;letter-spacing:.06em;color:#fff;background:var(--red);padding:5px 8px;border-radius:999px;white-space:nowrap}.badge.grey{background:#3a3636;color:#d6d0cc}
+.name{font-weight:700;overflow-wrap:anywhere;line-height:1.35}.meta{color:var(--muted);font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.facts{display:flex;gap:6px;flex-wrap:wrap}.fact{font-size:12px;color:var(--muted);background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:999px;padding:4px 9px}
+.actions{margin-top:auto;padding-top:4px;display:flex;gap:8px;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;gap:7px;min-height:42px;padding:9px 14px;border:1px solid var(--border);border-radius:10px;background:var(--elev);color:var(--text);font-weight:650;font-size:14px;cursor:pointer}
+.btn.primary{background:var(--red);border-color:var(--red);color:#fff}.btn.primary:hover{background:var(--bright)}.btn:hover{border-color:var(--muted)}
+.version{border-left:4px solid var(--red);padding-left:12px}.empty{border:1px dashed var(--border);border-radius:var(--radius);padding:24px;color:var(--muted);background:var(--surface)}
+.tablewrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface)}
+table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--faint);font-size:12px;text-transform:uppercase;letter-spacing:.06em}td .meta{font-size:12px}tbody tr:hover{background:rgba(255,255,255,.025)}
+footer{max-width:1180px;margin:0 auto;padding:0 24px 34px;color:var(--faint);font-size:13px;line-height:1.6}.hidden{display:none!important}
+@media(max-width:640px){.topbar .wrap{padding:9px 14px}header{padding:22px 14px 2px}main{padding:10px 14px 34px}footer{padding:0 14px 28px}
+.toolbar{top:57px;flex-direction:column;align-items:stretch}.toolbar input{flex:none;height:44px}.canonical a{font-size:14px}.chips{margin:0 -2px}.grid{grid-template-columns:1fr}.topnav a{padding:7px 9px;font-size:13px}.topnav a:first-child{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 "#;
 const LIBRARY_JS: &str = r#"
 const q=document.getElementById('q');let platform='All';
@@ -915,9 +959,11 @@ fn library_page(title: &str, subtitle: &str, stats: &[(String, String)], body: &
     format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <title>{} - TinyBucket Library</title><meta name=\"description\" content=\"{}\">\
-<style>{}</style></head><body><header><div class=\"wrap\"><div class=\"brand\">\
-<div class=\"mark\">TB</div><div><h1>{}</h1><p class=\"sub\">{}</p></div></div>\
-<div class=\"stats\">{}</div></div></header><main>{}</main>\
+<style>{}</style></head><body>\
+<div class=\"topbar\"><div class=\"wrap\"><a class=\"logo\" href=\"/library\"><span class=\"mark\">TB</span>TinyBucket Library</a>\
+<nav class=\"topnav\"><a href=\"/library\">All shelves</a><a href=\"/dukani\">Dukani POS</a></nav></div></div>\
+<header><div class=\"wrap\"><span class=\"eyebrow\">Public downloads - no login</span>\
+<h1>{}</h1><p class=\"sub\">{}</p><div class=\"stats\">{}</div></div></header><main>{}</main>\
 <footer>TinyBucket public library. Only public buckets and public prefixes are shown. \
 Downloads use the same public object URLs as the S3 API; version.json manifests stay machine-readable.</footer>\
 <script>{}</script></body></html>",
@@ -937,8 +983,8 @@ fn library_index(state: &State, req: Request) {
         cards.push_str(&format!("<article class=\"card\" data-search=\"dukani pos android windows linux macos\" data-platform=\"All\">\
 <div class=\"top\"><span class=\"badge\">DUKANI</span><span class=\"badge grey\">v{}</span></div>\
 <div class=\"name\">Dukani POS downloads</div><div class=\"meta\">Browse versions and platforms visually: Android, Windows, Linux and macOS.</div>\
-<div class=\"actions\"><a class=\"btn primary\" href=\"/dukani\">Open /dukani</a></div></article>",
-            xml_escape(&latest)));
+<div class=\"actions\"><a class=\"btn primary\" href=\"{}\">Open public bucket</a><a class=\"btn\" href=\"/dukani\">/dukani shelf</a></div></article>",
+            xml_escape(&latest), public_bucket_url(state, "dukani-pos-ota")));
     }
     for name in &names {
         let objs = visible_objects(state, name, "");
@@ -949,11 +995,11 @@ fn library_index(state: &State, req: Request) {
         cards.push_str(&format!("<article class=\"card\" data-search=\"{} {}\" data-platform=\"All\">\
 <div class=\"top\"><span class=\"badge grey\">PUBLIC BUCKET</span></div>\
 <div class=\"name\">{}</div><div class=\"meta\">{} - {} objects - {}<br>{}</div>\
-<div class=\"actions\"><a class=\"btn primary\" href=\"/library/{}/\">Browse library</a>\
-<a class=\"btn\" href=\"/{}/\">Bucket URL</a></div></article>",
+<div class=\"actions\"><a class=\"btn primary\" href=\"{}\">Open public bucket</a>\
+<a class=\"btn\" href=\"/library/{}/\">Library view</a></div></article>",
             xml_escape(name), xml_escape(&platforms.join(" ")), xml_escape(&pretty_bucket(name)),
             xml_escape(name), objs.len(), fmt_bytes(objs.iter().map(|o| o.size).sum()),
-            xml_escape(&platforms.join(" / ")), encode_path(name), encode_path(name)));
+            xml_escape(&platforms.join(" / ")), public_bucket_url(state, name), encode_path(name)));
     }
     if cards.is_empty() {
         cards = "<div class=\"empty\">No public buckets yet. Mark a bucket public-read, or publish a public prefix, and it will appear here.</div>".to_string();
@@ -1031,29 +1077,34 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
     // Platform filter chips
     let mut platforms: Vec<&str> = objects.iter().map(|o| platform_for(&o.key)).collect();
     platforms.sort_by_key(|p| platform_order(p)); platforms.dedup();
-    let mut chips = "<button class=\"chip on\" data-filter=\"All\">All platforms</button>".to_string();
+    let mut chips = "<div class=\"chips\"><button class=\"chip on\" data-filter=\"All\">All platforms</button>".to_string();
     for p in &platforms {
         chips.push_str(&format!("<button class=\"chip\" data-filter=\"{}\">{}</button>", p, p));
     }
+    chips.push_str("</div>");
 
     let card_for = |o: &ObjectMeta, badge: &str| -> String {
         let platform = platform_for(&o.key);
         let file = o.key.rsplit('/').next().unwrap_or(&o.key);
         let version = detect_version(&o.key).unwrap_or_else(|| "latest".to_string());
         format!("<article class=\"card\" data-search=\"{} {} {} {}\" data-platform=\"{}\">\
-<div class=\"top\"><span class=\"badge\">{}</span><span class=\"badge grey\">{}</span></div>\
+<div class=\"top\"><span class=\"picon\">{}</span><span class=\"badge grey\">{}</span></div>\
 <div class=\"name\">{}</div><div class=\"meta\">{}</div>\
-<div class=\"meta\">{} - {} - updated {}</div>\
+<div class=\"facts\"><span class=\"fact\">{}</span><span class=\"fact\">{}</span><span class=\"fact\">{}</span><span class=\"fact\">Updated {}</span></div>\
 <div class=\"actions\"><a class=\"btn primary\" href=\"{}\" download>Download</a>\
 <button class=\"btn\" data-copy=\"{}\">Copy link</button></div></article>",
             xml_escape(&o.key), platform, xml_escape(&version), xml_escape(file), platform,
-            platform_mark(platform), xml_escape(badge), xml_escape(file), xml_escape(&o.key),
-            fmt_bytes(o.size), xml_escape(&o.content_type), &iso8601(o.modified)[..10],
+            platform_icon(platform), xml_escape(badge), xml_escape(file), xml_escape(&o.key),
+            platform, file_kind(&o.key), fmt_bytes(o.size),
+            &iso8601(o.modified)[..10],
             object_link(&o.key), object_link(&o.key))
     };
 
     let mut body = String::new();
     body.push_str(&crumbs);
+    body.push_str(&format!("<div class=\"canonical\"><span class=\"lbl\">Public bucket</span>\
+<a href=\"{0}\">{0}</a><button class=\"btn\" data-copy=\"{0}\">Copy link</button></div>",
+        public_bucket_url(state, bucket)));
     body.push_str(&format!("<div class=\"toolbar\"><input id=\"q\" type=\"search\" placeholder=\"Search versions, platforms, files...\" aria-label=\"Search this shelf\">{}</div>", chips));
 
     // Latest release shelf first.
@@ -1064,7 +1115,7 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
             .collect();
         latest.sort_by_key(|o| (platform_order(platform_for(&o.key)), o.key.clone()));
         if !latest.is_empty() {
-            body.push_str(&format!("<section data-section><h2>Latest release - v{}</h2><div class=\"grid\">",
+            body.push_str(&format!("<section data-section><div class=\"sec-head\"><h2>Latest release - v{}</h2><span class=\"hint\">Newest build for every platform</span></div><div class=\"grid\">",
                 xml_escape(&latest_version)));
             for o in latest { body.push_str(&card_for(o, &format!("v{}", latest_version))); }
             body.push_str("</div></section>");
@@ -1073,7 +1124,7 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
 
     // Folders
     if !folders.is_empty() {
-        body.push_str("<section data-section><h2>Folders</h2><div class=\"grid\">");
+        body.push_str("<section data-section><div class=\"sec-head\"><h2>Folders</h2><span class=\"hint\">Browse the bucket structure</span></div><div class=\"grid\">");
         for folder in &folders {
             let name = folder.trim_end_matches('/').rsplit('/').next().unwrap_or(folder);
             let inside: Vec<&ObjectMeta> = objects.iter().filter(|o| o.key.starts_with(folder.as_str())).collect();
@@ -1083,7 +1134,7 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
 <div class=\"top\"><span class=\"mark\">{}</span><span class=\"badge grey\">FOLDER</span></div>\
 <div class=\"name\">{}</div><div class=\"meta\">{}</div><div class=\"meta\">{} objects - {}</div>\
 <div class=\"actions\"><a class=\"btn primary\" href=\"{}\">Open folder</a></div></article>",
-                xml_escape(folder), platform, platform, platform_mark(platform),
+                xml_escape(folder), platform, platform, platform_icon("Folder"),
                 xml_escape(name), xml_escape(folder), inside.len(), fmt_bytes(bytes),
                 folder_link(folder)));
         }
@@ -1091,26 +1142,25 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
     }
 
     // Every version, newest first, grouped by platform inside the version.
-    for version in &versions {
+    for version in versions.iter().filter(|v| *v != &latest_version) {
         let mut items: Vec<&ObjectMeta> = objects.iter()
             .filter(|o| detect_version(&o.key).as_deref() == Some(version.as_str()))
             .filter(|o| !o.key.ends_with("version.json"))
             .collect();
         if items.is_empty() { continue; }
         items.sort_by_key(|o| (platform_order(platform_for(&o.key)), o.key.clone()));
-        body.push_str(&format!("<section data-section><h2 class=\"version\">Version {}{}</h2><div class=\"grid\">",
-            xml_escape(version),
-            if version == &latest_version { " - latest" } else { "" }));
+        body.push_str(&format!("<section data-section><div class=\"sec-head\"><h2 class=\"version\">Version {}</h2><span class=\"hint\">Older release, kept for rollback</span></div><div class=\"grid\">",
+            xml_escape(version)));
         for o in items { body.push_str(&card_for(o, &format!("v{}", version))); }
         body.push_str("</div></section>");
     }
 
     // All files under this prefix (manifests, latest pointers, everything).
-    body.push_str("<section data-section><h2>All files</h2>");
+    body.push_str("<section data-section><div class=\"sec-head\"><h2>All files</h2><span class=\"hint\">Manifests and latest pointers included</span></div>");
     if objects.is_empty() {
         body.push_str("<div class=\"empty\">This public shelf is empty.</div>");
     } else {
-        body.push_str("<table><thead><tr><th>File</th><th>Platform</th><th>Size</th><th>Updated</th><th></th></tr></thead><tbody>");
+        body.push_str("<div class=\"tablewrap\"><table><thead><tr><th>File</th><th>Platform</th><th>Size</th><th>Updated</th><th></th></tr></thead><tbody>");
         let mut sorted: Vec<&ObjectMeta> = objects.iter().collect();
         sorted.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.key.cmp(&b.key)));
         for o in sorted {
@@ -1124,7 +1174,7 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
                 platform, xml_escape(&version), fmt_bytes(o.size), &iso8601(o.modified)[..10],
                 object_link(&o.key)));
         }
-        body.push_str("</tbody></table>");
+        body.push_str("</tbody></table></div>");
     }
     body.push_str("</section>");
     let _ = immediate;
@@ -1174,6 +1224,7 @@ fn library_json(state: &State, req: Request, bucket: Option<&str>, prefix: &str)
             "bucket": bucket, "prefix": prefix, "folders": folders,
             "versions": versions, "latest_version": versions.first(),
             "library_url": format!("/library/{}/{}", bucket, encode_path(&prefix)),
+            "public_url": public_bucket_url(state, bucket),
             "files": files,
         }));
     }
@@ -1186,6 +1237,7 @@ fn library_json(state: &State, req: Request, bucket: Option<&str>, prefix: &str)
             "bytes": objs.iter().map(|o| o.size).sum::<u64>(),
             "latest_version": versions.first(),
             "library_url": format!("/library/{}/", name),
+            "public_url": public_bucket_url(state, name),
             "alias_url": if name == "dukani-pos-ota" { Some("/dukani") } else { None },
         })
     }).collect();
@@ -2755,6 +2807,9 @@ mod tests {
         assert_eq!(platform_for("desktop/macos/dukani-pos-latest.dmg"), "macOS");
         assert_eq!(encode_path("desktop/Dukani POS_2.0.28_x64-setup.exe"),
             "desktop/Dukani%20POS_2.0.28_x64-setup.exe");
+        assert_eq!(file_kind("mobile/dukani-pos-2.0.28.apk"), "Android app");
+        assert_eq!(file_kind("mobile/version.json"), "Update manifest");
+        assert!(platform_icon("Android").contains("<svg"));
     }
     #[test]
     fn hash_known() {
