@@ -58,6 +58,7 @@ document.querySelector('#app')!.innerHTML = `
     <div><h1>TinyBucket</h1><p>Custom backup storage · Rust binary · ~3 MB RAM · v0.2.4</p></div>
   </div>
   <div class="health"><span id="dot"></span><span id="health-text">not connected</span></div>
+  <a class="primary-btn" href="/api-docs.html">API docs</a>
 </header>
 
 <section class="card connect">
@@ -366,11 +367,22 @@ async function renderAdminKeyStatus() {
     ($('#rotate-admin-key') as HTMLButtonElement).disabled = !st.flagged;
     ($('#flag-admin-key') as HTMLButtonElement).textContent = st.flagged ? 'Unflag admin key' : 'Flag admin key';
     ($('#flag-admin-key') as HTMLElement).dataset.flagged = st.flagged ? '1' : '';
+    if (st.flagged && !sessionStorage.getItem('tb_flag_prompt_admin')) {
+      sessionStorage.setItem('tb_flag_prompt_admin', '1');
+      if (confirm('This admin key is FLAGGED (shown/shared). Recommended: rotate it now. Rotate now? The new secret is shown once and the old key dies immediately.')) {
+        ($('#rotate-admin-key') as HTMLButtonElement).click();
+      }
+    }
   } catch { /* older backend: leave hint */ }
 }
 
 async function renderKeys() {
   const { keys } = await api<{ keys: AccessKey[] }>('/api/keys');
+  const flaggedKeys = keys.filter((k) => k.flagged);
+  if (flaggedKeys.length && !sessionStorage.getItem('tb_flag_prompt_keys')) {
+    sessionStorage.setItem('tb_flag_prompt_keys', '1');
+    alert(`Rotation recommended: ${flaggedKeys.length} flagged access key(s) (${flaggedKeys.map((k) => k.id).join(', ')}). Flagged keys were shown/shared — use Rotate in Access keys; the new secret is shown once and the old secret dies immediately.`);
+  }
   $('#key-list').innerHTML = keys.length ? keys.map((k) => `
     <div class="item"><span class="name mono">${esc(k.id)}</span>
       <span class="meta">${esc(k.bucket)} · ${esc(k.permission)} · gen ${k.generation || 1}${k.flagged ? ' · FLAGGED' : ''} · ${k.requests || 0} requests${k.quota_bytes ? ` · quota ${fmtBytes(k.quota_bytes)}` : ' · no quota'}</span>

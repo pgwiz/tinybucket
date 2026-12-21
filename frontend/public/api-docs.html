@@ -1,0 +1,45 @@
+<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TinyBucket API docs</title><style>
+body{font-family:system-ui,sans-serif;max-width:920px;margin:0 auto;padding:24px;line-height:1.55;color:#17202a;background:#fff}
+h1{margin-bottom:4px}h2{margin-top:32px;border-bottom:2px solid #e31e24;padding-bottom:6px}
+code,pre{background:#f3f5f7;border-radius:8px}code{padding:2px 6px}pre{padding:14px;overflow:auto}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #dde3e8;padding:8px;text-align:left;vertical-align:top}
+.warn{background:#fff4e5;border:1px solid #f0b429;border-radius:10px;padding:14px}
+a{color:#c1121f}.m{font-weight:700;white-space:nowrap}
+</style></head><body>
+<p><a href="/">← TinyBucket</a></p><h1>TinyBucket API</h1>
+<p>Frontend: <a href="https://tinybucket.wpg.qzz.io">tinybucket.wpg.qzz.io</a> · Backend endpoint: <code>https://bucket.pgwiz.cloud</code> · Public library: <a href="https://bucket.pgwiz.cloud/library">/library</a></p>
+<div class="warn"><b>Flag rule:</b> a key that was shown, shared or sent in chat must be <b>flagged</b>. Only flagged keys can be rotated. When you connect with a flagged admin key — or flagged access keys exist — TinyBucket prompts you to rotate. Rotation shows the new secret once and kills the old secret immediately.</div>
+<h2>Auth</h2><p>Admin/API calls use <code>Authorization: Bearer &lt;admin-key-or-access-key-secret&gt;</code>. Access keys are scoped to one bucket with a permission and optional quota; the secret is shown once at creation/rotation. Never put a real key in docs, code or screenshots — if you do, flag it, then rotate it.</p>
+<h2>Core endpoints</h2><table>
+<tr><th>Method</th><th>Path</th><th>Use</th></tr>
+<tr><td class="m">GET</td><td><code>/</code></td><td>Health/version (public)</td></tr>
+<tr><td class="m">GET</td><td><code>/api/stats</code></td><td>Buckets/objects/bytes/RAM (admin)</td></tr>
+<tr><td class="m">GET/POST</td><td><code>/api/buckets</code></td><td>List / create bucket <code>{"name":"my-bucket"}</code></td></tr>
+<tr><td class="m">GET</td><td><code>/api/buckets/{bucket}/objects</code></td><td>List objects</td></tr>
+<tr><td class="m">PUT/GET/DELETE</td><td><code>/api/buckets/{bucket}/objects/{key}</code></td><td>Upload (≤8 MB direct) / download / delete object</td></tr>
+<tr><td class="m">POST</td><td><code>/api/buckets/{bucket}/multipart</code></td><td>Start multipart; then <code>PUT /api/multipart/{id}/parts/{n}</code>, <code>POST /api/multipart/{id}/complete</code></td></tr>
+<tr><td class="m">POST</td><td><code>/api/presign</code></td><td>Presigned URL <code>{"method":"GET","bucket":"…","key":"…","expires_in":3600}</code></td></tr>
+<tr><td class="m">GET/POST/DELETE</td><td><code>/api/keys</code>, <code>/api/keys/{id}</code></td><td>List / create scoped key / revoke</td></tr>
+<tr><td class="m">POST</td><td><code>/api/keys/{id}/flag</code></td><td>Flag/unflag: <code>{"flagged":true}</code></td></tr>
+<tr><td class="m">POST</td><td><code>/api/keys/{id}/rotate</code></td><td>Rotate a <b>flagged</b> key; new secret shown once</td></tr>
+<tr><td class="m">GET/POST</td><td><code>/api/admin/key-status</code>, <code>/api/admin/flag-key</code>, <code>/api/admin/rotate-key</code></td><td>Admin key generation/flag; flag, then rotate</td></tr>
+<tr><td class="m">GET/PUT</td><td><code>/api/buckets/{bucket}/versioning|compression|object-lock|webhook|placement|tiering</code></td><td>Bucket settings</td></tr>
+<tr><td class="m">GET/POST/DELETE</td><td><code>/api/buckets/{bucket}/snapshots</code></td><td>Snapshots</td></tr>
+<tr><td class="m">GET</td><td><code>/api/usage</code>, <code>/api/dedup</code>, <code>/api/tiers/health</code>, <code>/api/audit?tail=50</code></td><td>Usage, dedup, tiers, audit (admin)</td></tr>
+</table>
+<h2>Examples</h2>
+<pre>curl https://bucket.pgwiz.cloud/
+curl -H "Authorization: Bearer $TINYBUCKET_KEY" https://bucket.pgwiz.cloud/api/buckets
+curl -X PUT -H "Authorization: Bearer $TINYBUCKET_KEY" \
+  --data-binary @backup.tar.gz \
+  https://bucket.pgwiz.cloud/api/buckets/my-bucket/objects/backup.tar.gz</pre>
+<h2>Rotate a shown key</h2>
+<pre># 1) flag it (unlocks rotation)
+curl -X POST -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"flagged":true}' https://bucket.pgwiz.cloud/api/keys/{id}/flag
+# 2) rotate — save the new secret once; the old one is dead
+curl -X POST -H "Authorization: Bearer $ADMIN_KEY" \
+  https://bucket.pgwiz.cloud/api/keys/{id}/rotate</pre>
+<p>Public buckets are readable via the library/host without a key; private buckets always require one.</p>
+</body></html>
