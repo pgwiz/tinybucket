@@ -10,7 +10,7 @@ a{color:#c1121f}.m{font-weight:700;white-space:nowrap}
 <p><a href="/">← TinyBucket</a></p><h1>TinyBucket API</h1>
 <p>Frontend: <a href="https://tinybucket.wpg.qzz.io">tinybucket.wpg.qzz.io</a> · Backend endpoint: <code>https://bucket.pgwiz.cloud</code> · Public library: <a href="https://bucket.pgwiz.cloud/library">/library</a></p>
 <div class="warn"><b>Flag rule:</b> a key that was shown, shared or sent in chat must be <b>flagged</b>. Only flagged keys can be rotated. When you connect with a flagged admin key — or flagged access keys exist — TinyBucket prompts you to rotate. Rotation shows the new secret once and kills the old secret immediately.</div>
-<h2>Auth</h2><p>Admin/API calls use <code>Authorization: Bearer &lt;admin-key-or-access-key-secret&gt;</code>. Access keys are scoped to one bucket with a permission and optional quota; the secret is shown once at creation/rotation. Never put a real key in docs, code or screenshots — if you do, flag it, then rotate it.</p>
+<h2>Auth</h2><p>Admin calls use <code>Authorization: Bearer &lt;admin-key&gt;</code>. Access-key calls use <code>Authorization: Bearer &lt;key-id&gt;.&lt;secret&gt;</code> (the <code>token</code> returned at creation/rotation), <code>Bearer &lt;secret&gt;</code> alone, or the pair <code>X-Access-Key-Id</code> + <code>X-Access-Key-Secret</code>. Access keys are scoped to one bucket only — a key for bucket A gets 403 on bucket B — with a permission and optional quota; the secret is shown once at creation/rotation. Never put a real key in docs, code or screenshots — if you do, flag it, then rotate it.</p>
 <h2>Core endpoints</h2><table>
 <tr><th>Method</th><th>Path</th><th>Use</th></tr>
 <tr><td class="m">GET</td><td><code>/</code></td><td>Health/version (public)</td></tr>

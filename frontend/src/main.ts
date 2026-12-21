@@ -405,7 +405,7 @@ async function renderKeys() {
   document.querySelectorAll('[data-rotate]').forEach((el) => el.addEventListener('click', async () => {
     const id = (el as HTMLElement).dataset.rotate;
     const r = await api(`/api/keys/${id}/rotate`, { method: 'POST' });
-    prompt(`New secret for ${id} (generation ${r.generation}) — shown once, old secret is dead:`, r.secret);
+    prompt(`New secret for ${id} (generation ${r.generation}) — shown once, old secret is dead. Use as Authorization: Bearer <token>:`, r.token || `${id}.${r.secret}`);
     await renderKeys();
   }));
 }
@@ -547,8 +547,8 @@ $('#new-key').addEventListener('submit', async (e) => {
     const k = await api('/api/keys', { method: 'POST',
       body: JSON.stringify({ bucket: currentBucket, permission: fd.get('permission'),
         quota_bytes: quotaMb > 0 ? Math.round(quotaMb * 1048576) : 0 }) });
-    prompt(`Access key for ${currentBucket} (secret shown once — copy now):`,
-      `ID: ${k.id}\nSecret: ${k.secret}`);
+    prompt(`Access key for ${currentBucket} (shown once — copy now). Use as Authorization: Bearer <token>:`,
+      k.token || `${k.id}.${k.secret}`);
     await Promise.allSettled([renderKeys(), renderUsage()]);
   } catch (err) { toast((err as Error).message, true); }
 });

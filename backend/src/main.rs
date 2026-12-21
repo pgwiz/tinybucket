@@ -439,7 +439,7 @@ impl Perm {
 }
 fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
     let bearer = header(req, "Authorization")
-        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.to_string()));
+        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.trim().to_string()));
     let admin_key = state.admin_key();
     if let Some(tok) = &bearer {
         if !admin_key.is_empty() && tok == &admin_key { return Perm::Admin; }
@@ -457,7 +457,26 @@ fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
     if let (Some(id), Some(secret)) = (id, secret) {
         let keys = state.keys.lock().unwrap();
         if let Some(k) = keys.iter().find(|k| k.id == id) {
-            if k.secret_hash == sha256_hex(secret.as_bytes()) {
+            if k.secret_hash == sha256_hex(secret.trim().as_bytes()) {
+                if bucket.map(|b| b == k.bucket).unwrap_or(true) {
+                    return match k.permission.as_str() {
+                        "read" => Perm::Read,
+                        "write" => Perm::Write,
+                        _ => Perm::ReadWrite,
+                    };
+                }
+            }
+        }
+    }
+    // Secret alone as Bearer (no "id." prefix): the secret is 24 random
+    // bytes, so a hash lookup is as safe as id+secret. This matches what
+    // the dashboard/docs show users ("Secret: ...") — previously a
+    // secret-only Bearer silently fell through to Perm::None / 403.
+    if let Some(tok) = &bearer {
+        if !tok.contains('.') {
+            let hash = sha256_hex(tok.as_bytes());
+            let keys = state.keys.lock().unwrap();
+            if let Some(k) = keys.iter().find(|k| k.secret_hash == hash) {
                 if bucket.map(|b| b == k.bucket).unwrap_or(true) {
                     return match k.permission.as_str() {
                         "read" => Perm::Read,
@@ -2333,8 +2352,8 @@ fn handle(state: Arc<State>, mut req: Request) {
                 });
                 state.save_keys();
                 return json(req, 201, serde_json::json!({
-                    "id": id, "secret": secret, "bucket": bucket, "permission": permission, "flagged": false, "generation": 1,
-                    "note": "secret shown once"
+                    "token": format!("{}.{}", id, secret), "id": id, "secret": secret, "bucket": bucket, "permission": permission, "flagged": false, "generation": 1,
+                    "note": "secret shown once; use Authorization: Bearer <token> (id.secret) or Bearer <secret>"
                 }));
             }
             _ => return err(req, 405, "method not allowed"),
@@ -2391,8 +2410,8 @@ fn handle(state: Arc<State>, mut req: Request) {
             Some((secret, generation)) => {
                 state.save_keys();
                 return json(req, 200, serde_json::json!({
-                    "id": seg[2], "secret": secret, "generation": generation, "flagged": false,
-                    "note": "secret shown once; old secret invalid now"
+                    "token": format!("{}.{}", seg[2], secret), "id": seg[2], "secret": secret, "generation": generation, "flagged": false,
+                    "note": "secret shown once; old secret invalid now; use Authorization: Bearer <token> (id.secret) or Bearer <secret>"
                 }));
             }
             None => return err(req, 409, "key is not flagged; only flagged keys can be rotated"),
