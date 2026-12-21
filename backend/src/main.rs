@@ -489,6 +489,43 @@ fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
     }
     Perm::None
 }
+// Bucket a non-admin credential is scoped to, for narrowing list endpoints.
+// Callers must authenticate first (auth()/sigv4_auth()); this only identifies
+// which single bucket an already-verified scoped key belongs to, so a scoped
+// key never enumerates other buckets' names, object counts or sizes.
+// Returns None for admin/unknown credentials — list callers fail closed.
+fn scoped_bucket_name(state: &State, req: &Request, query: Option<&HashMap<String, String>>) -> Option<String> {
+    let bearer = header(req, "Authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.trim().to_string()));
+    let keys = state.keys.lock().unwrap();
+    if let (Some(id), Some(secret)) = (header(req, "X-Access-Key-Id"), header(req, "X-Access-Key-Secret")) {
+        if let Some(k) = keys.iter().find(|k| k.id == id) {
+            if k.secret_hash == sha256_hex(secret.trim().as_bytes()) { return Some(k.bucket.clone()); }
+        }
+    }
+    if let Some(tok) = &bearer {
+        if let Some((id, secret)) = tok.split_once('.') {
+            if let Some(k) = keys.iter().find(|k| k.id == id) {
+                if k.secret_hash == sha256_hex(secret.trim().as_bytes()) { return Some(k.bucket.clone()); }
+            }
+        } else {
+            let hash = sha256_hex(tok.as_bytes());
+            if let Some(k) = keys.iter().find(|k| k.secret_hash == hash) { return Some(k.bucket.clone()); }
+        }
+    }
+    // SigV4: signature already verified by sigv4_auth() before this is used
+    // on the S3 list path; here we only map credential id -> its bucket.
+    let credential = query.and_then(|q| q.get("X-Amz-Credential").cloned())
+        .or_else(|| header(req, "Authorization")
+        .and_then(|v| v.split("Credential=").nth(1).map(|s| s.split(',').next().unwrap_or("").trim().to_string()))
+        .filter(|s| !s.is_empty()));
+    if let Some(cred) = credential {
+        if let Some(id) = cred.split('/').next() {
+            if let Some(k) = keys.iter().find(|k| k.id == id) { return Some(k.bucket.clone()); }
+        }
+    }
+    None
+}
 fn presigned_ok(state: &State, method: &str, bucket: &str, key: &str, q: &HashMap<String, String>) -> bool {
     let (Some(exp), Some(sig)) = (q.get("expires"), q.get("sig")) else { return false };
     let Ok(exp) = exp.parse::<u64>() else { return false };
@@ -1276,6 +1313,11 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
         if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
             for e in rd.flatten() { if e.path().is_dir() { names.push(e.file_name().to_string_lossy().into_owned()); } }
         }
+        // Scoped keys list only their own bucket; admin lists all.
+        if perm != Perm::Admin {
+            let own = scoped_bucket_name(&state, &req, Some(&query));
+            names.retain(|n| Some(n) == own.as_ref());
+        }
         names.sort();
         let buckets_xml: String = names.iter().map(|n| format!(
             "<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>",
@@ -1897,12 +1939,19 @@ fn handle(state: Arc<State>, mut req: Request) {
     if seg == ["api", "buckets"] {
         match method {
             Method::Get => {
-                if auth(&state, &req, None) == Perm::None { return err(req, 403, "auth required"); }
+                let perm = auth(&state, &req, None);
+                if perm == Perm::None { return err(req, 403, "auth required"); }
                 let mut names = Vec::new();
                 if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
                     for e in rd.flatten() {
                         if e.path().is_dir() { names.push(e.file_name().to_string_lossy().into_owned()); }
                     }
+                }
+                // Scoped keys list only their own bucket (name, counts,
+                // bytes, flags); admin lists all. Fail closed if unknown.
+                if perm != Perm::Admin {
+                    let own = scoped_bucket_name(&state, &req, None);
+                    names.retain(|n| Some(n) == own.as_ref());
                 }
                 names.sort();
                 let list: Vec<_> = names.iter().map(|n| {
