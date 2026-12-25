@@ -42,6 +42,48 @@ struct AccessKey {
     #[serde(default)] flagged: bool,
     #[serde(default = "default_generation")] generation: u64,
     #[serde(default)] rotated: u64,
+    /// Human label for admin-generated scoped keys (e.g. who it was given to).
+    #[serde(default)] label: String,
+    /// Object-key prefix this key is confined to ("" = whole bucket).
+    #[serde(default)] prefix: String,
+    /// Unix expiry; 0 = never expires.
+    #[serde(default)] expires: u64,
+    /// Revoked keys stay on record but authenticate nowhere.
+    #[serde(default)] revoked: bool,
+}
+impl AccessKey {
+    fn perm(&self) -> Perm {
+        match self.permission.as_str() {
+            "read" => Perm::Read,
+            "write" => Perm::Write,
+            _ => Perm::ReadWrite,
+        }
+    }
+    fn is_active_at(&self, t: u64) -> bool {
+        !self.revoked && (self.expires == 0 || self.expires > t)
+    }
+    fn is_active(&self) -> bool { self.is_active_at(now()) }
+    /// Prefix confinement: unscoped keys reach every key in their bucket;
+    /// a prefix-scoped key only reaches keys under its prefix.
+    fn allows_object(&self, key: &str) -> bool {
+        self.prefix.is_empty() || key.starts_with(&self.prefix)
+    }
+}
+fn valid_key_prefix(prefix: &str) -> bool {
+    !prefix.starts_with('/') && !prefix.contains("..")
+}
+/// Prefix gate for an optional scoped credential. None means admin (or a
+/// public/presigned grant checked separately by the caller), so it passes;
+/// callers always combine this with a Perm check.
+fn key_prefix_allows(key: &Option<AccessKey>, object_key: &str) -> bool {
+    key.as_ref().map(|k| k.allows_object(object_key)).unwrap_or(true)
+}
+fn filter_key_prefix<T>(items: Vec<T>, key: &Option<AccessKey>, get: impl Fn(&T) -> &str) -> Vec<T> {
+    match key {
+        Some(k) if !k.prefix.is_empty() =>
+            items.into_iter().filter(|i| k.allows_object(get(i))).collect(),
+        _ => items,
+    }
 }
 fn default_generation() -> u64 { 1 }
 
@@ -129,6 +171,9 @@ struct State {
     keys: Mutex<Vec<AccessKey>>,
     admin: Mutex<AdminKeyState>,
     started: u64,
+    /// Failed /library/access attempts per client IP (unix secs), for
+    /// brute-force rate limiting. In-memory: a restart clears lockouts.
+    access_failures: Mutex<HashMap<String, Vec<u64>>>,
 }
 
 fn now() -> u64 {
@@ -292,6 +337,12 @@ impl State {
         fs::read_to_string(self.bucket_dir(bucket).join("config.json")).ok()
             .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
+    fn ensure_bucket_config(&self, bucket: &str) {
+        // Creation (admin template/API/S3) must write config.json: without it
+        // the bucket silently defaults private and never shows in /library.
+        let path = self.bucket_dir(bucket).join("config.json");
+        if !path.exists() { self.save_bucket_config(bucket, &BucketConfig::default()); }
+    }
     fn save_bucket_config(&self, bucket: &str, cfg: &BucketConfig) {
         let _ = fs::create_dir_all(self.bucket_dir(bucket));
         let _ = fs::write(self.bucket_dir(bucket).join("config.json"),
@@ -438,14 +489,20 @@ impl Perm {
     fn can_write(&self) -> bool { matches!(self, Perm::Write | Perm::ReadWrite | Perm::Admin) }
 }
 fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
+    auth_with_key(state, req, bucket).0
+}
+/// Like auth(), but also returns the verified scoped key (None for admin)
+/// so callers can enforce its object-key prefix. Expired/revoked keys
+/// authenticate as Perm::None everywhere.
+fn auth_with_key(state: &State, req: &Request, bucket: Option<&str>) -> (Perm, Option<AccessKey>) {
     let bearer = header(req, "Authorization")
         .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.trim().to_string()));
     let admin_key = state.admin_key();
     if let Some(tok) = &bearer {
-        if !admin_key.is_empty() && tok == &admin_key { return Perm::Admin; }
+        if !admin_key.is_empty() && tok == &admin_key { return (Perm::Admin, None); }
     }
     if let Some(k) = header(req, "X-Admin-Key") {
-        if !admin_key.is_empty() && k == admin_key { return Perm::Admin; }
+        if !admin_key.is_empty() && k == admin_key { return (Perm::Admin, None); }
     }
     let (id, secret) = match (header(req, "X-Access-Key-Id"), header(req, "X-Access-Key-Secret")) {
         (Some(i), Some(s)) => (Some(i), Some(s)),
@@ -457,13 +514,9 @@ fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
     if let (Some(id), Some(secret)) = (id, secret) {
         let keys = state.keys.lock().unwrap();
         if let Some(k) = keys.iter().find(|k| k.id == id) {
-            if k.secret_hash == sha256_hex(secret.trim().as_bytes()) {
+            if k.is_active() && k.secret_hash == sha256_hex(secret.trim().as_bytes()) {
                 if bucket.map(|b| b == k.bucket).unwrap_or(true) {
-                    return match k.permission.as_str() {
-                        "read" => Perm::Read,
-                        "write" => Perm::Write,
-                        _ => Perm::ReadWrite,
-                    };
+                    return (k.perm(), Some(k.clone()));
                 }
             }
         }
@@ -477,17 +530,13 @@ fn auth(state: &State, req: &Request, bucket: Option<&str>) -> Perm {
             let hash = sha256_hex(tok.as_bytes());
             let keys = state.keys.lock().unwrap();
             if let Some(k) = keys.iter().find(|k| k.secret_hash == hash) {
-                if bucket.map(|b| b == k.bucket).unwrap_or(true) {
-                    return match k.permission.as_str() {
-                        "read" => Perm::Read,
-                        "write" => Perm::Write,
-                        _ => Perm::ReadWrite,
-                    };
+                if k.is_active() && bucket.map(|b| b == k.bucket).unwrap_or(true) {
+                    return (k.perm(), Some(k.clone()));
                 }
             }
         }
     }
-    Perm::None
+    (Perm::None, None)
 }
 // Bucket a non-admin credential is scoped to, for narrowing list endpoints.
 // Callers must authenticate first (auth()/sigv4_auth()); this only identifies
@@ -500,17 +549,19 @@ fn scoped_bucket_name(state: &State, req: &Request, query: Option<&HashMap<Strin
     let keys = state.keys.lock().unwrap();
     if let (Some(id), Some(secret)) = (header(req, "X-Access-Key-Id"), header(req, "X-Access-Key-Secret")) {
         if let Some(k) = keys.iter().find(|k| k.id == id) {
-            if k.secret_hash == sha256_hex(secret.trim().as_bytes()) { return Some(k.bucket.clone()); }
+            if k.is_active() && k.secret_hash == sha256_hex(secret.trim().as_bytes()) { return Some(k.bucket.clone()); }
         }
     }
     if let Some(tok) = &bearer {
         if let Some((id, secret)) = tok.split_once('.') {
             if let Some(k) = keys.iter().find(|k| k.id == id) {
-                if k.secret_hash == sha256_hex(secret.trim().as_bytes()) { return Some(k.bucket.clone()); }
+                if k.is_active() && k.secret_hash == sha256_hex(secret.trim().as_bytes()) { return Some(k.bucket.clone()); }
             }
         } else {
             let hash = sha256_hex(tok.as_bytes());
-            if let Some(k) = keys.iter().find(|k| k.secret_hash == hash) { return Some(k.bucket.clone()); }
+            if let Some(k) = keys.iter().find(|k| k.secret_hash == hash) {
+                if k.is_active() { return Some(k.bucket.clone()); }
+            }
         }
     }
     // SigV4: signature already verified by sigv4_auth() before this is used
@@ -521,7 +572,9 @@ fn scoped_bucket_name(state: &State, req: &Request, query: Option<&HashMap<Strin
         .filter(|s| !s.is_empty()));
     if let Some(cred) = credential {
         if let Some(id) = cred.split('/').next() {
-            if let Some(k) = keys.iter().find(|k| k.id == id) { return Some(k.bucket.clone()); }
+            if let Some(k) = keys.iter().find(|k| k.id == id) {
+                if k.is_active() { return Some(k.bucket.clone()); }
+            }
         }
     }
     None
@@ -531,6 +584,169 @@ fn presigned_ok(state: &State, method: &str, bucket: &str, key: &str, q: &HashMa
     let Ok(exp) = exp.parse::<u64>() else { return false };
     if exp < now() { return false; }
     state.sign(method, bucket, key, exp) == *sig
+}
+
+// ---------- Library private access cookie ----------
+// POST /library/access with a read/readwrite scoped key sets
+// tb_access = <key_id>.<exp>.<hmac> where hmac is HMAC-SHA256 with the
+// signing secret over "library:<id>:<exp>". The cookie alone grants
+// nothing: every request re-checks the key still exists, is unexpired /
+// unrevoked, can read, and covers the bucket + object prefix.
+const LIBRARY_COOKIE: &str = "tb_access";
+fn library_cookie_exp(key_expires: u64, t: u64) -> u64 {
+    let session = t + 12 * 3600;
+    if key_expires > 0 { session.min(key_expires) } else { session }
+}
+fn library_cookie_value(secret: &[u8], key_id: &str, exp: u64) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+    mac.update(format!("library:{}:{}", key_id, exp).as_bytes());
+    format!("{}.{}.{}", key_id, exp, hex(&mac.finalize().into_bytes()))
+}
+fn verify_library_cookie(secret: &[u8], value: &str, t: u64) -> Option<(String, u64)> {
+    let mut parts = value.splitn(3, '.');
+    let id = parts.next()?;
+    let exp: u64 = parts.next()?.parse().ok()?;
+    let sig = parts.next()?;
+    if id.is_empty() || exp <= t { return None; }
+    let expected = library_cookie_value(secret, id, exp);
+    let expected_sig = expected.rsplit('.').next()?;
+    if sig.len() != expected_sig.len() { return None; }
+    let mut diff = 0u8;
+    for (a, b) in sig.bytes().zip(expected_sig.bytes()) { diff |= a ^ b; }
+    if diff != 0 { return None; }
+    Some((id.to_string(), exp))
+}
+fn cookie_value(req: &Request, name: &str) -> Option<String> {
+    let raw = header(req, "Cookie")?;
+    for pair in raw.split(';') {
+        if let Some((k, v)) = pair.trim().split_once('=') {
+            if k == name { return Some(v.to_string()); }
+        }
+    }
+    None
+}
+/// The read-capable scoped key behind a valid tb_access cookie, if any.
+/// Write-only, expired and revoked keys never resolve here.
+fn library_access_key(state: &State, req: &Request) -> Option<AccessKey> {
+    let value = cookie_value(req, LIBRARY_COOKIE)?;
+    let (id, exp) = verify_library_cookie(&state.cfg.signing_secret, &value, now())?;
+    let keys = state.keys.lock().unwrap();
+    let k = keys.iter().find(|k| k.id == id)?;
+    if !k.is_active() || !k.perm().can_read() { return None; }
+    if k.expires > 0 && exp > k.expires { return None; }
+    Some(k.clone())
+}
+fn library_cookie_allows(state: &State, req: &Request, bucket: &str, object_key: &str) -> bool {
+    library_access_key(state, req)
+        .map(|k| k.bucket == bucket && k.allows_object(object_key))
+        .unwrap_or(false)
+}
+// ---------- Library access rate limit (brute-force guard) ----------
+// 5 failed key entries per client IP in 15 minutes locks further attempts
+// (even correct ones) until the oldest failure leaves the window; a
+// success clears the IP. A global cap blunts distributed guessing.
+const ACCESS_MAX_FAILURES: usize = 5;
+const ACCESS_GLOBAL_MAX_FAILURES: usize = 100;
+const ACCESS_WINDOW_SECS: u64 = 15 * 60;
+/// Seconds until another attempt is allowed, or None if allowed now.
+fn access_retry_after(failures: &[u64], t: u64, max: usize, window: u64) -> Option<u64> {
+    let in_window: Vec<u64> = failures.iter().cloned()
+        .filter(|f| *f > t.saturating_sub(window) && *f <= t).collect();
+    if in_window.len() < max { return None; }
+    let oldest = *in_window.iter().min().unwrap();
+    Some((oldest + window).saturating_sub(t).max(1))
+}
+/// Cloudflare edge ranges (cloudflare.com/ips, fetched 2026-12-25).
+/// bucket.pgwiz.cloud is proxied, so nginx sees a rotating edge IP;
+/// the real client is in CF-Connecting-IP, trusted only when the
+/// nginx peer (X-Real-IP) is actually a Cloudflare edge address, so
+/// direct-to-origin requests cannot spoof it to dodge the limit.
+const CLOUDFLARE_CIDRS: &[&str] = &[
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+    "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+    "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net, bits)) = cidr.split_once('/') else { return false };
+    let (Ok(net), Ok(bits)) = (net.parse::<std::net::IpAddr>(), bits.parse::<u32>()) else {
+        return false;
+    };
+    let (a, b, total) = match (ip, net) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) =>
+            (u32::from(a) as u128, u32::from(b) as u128, 32),
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) =>
+            (u128::from(a), u128::from(b), 128),
+        _ => return false,
+    };
+    if bits > total { return false; }
+    if bits == 0 { return true; }
+    let shift = total - bits;
+    (a >> shift) == (b >> shift)
+}
+fn is_cloudflare_ip(ip: std::net::IpAddr) -> bool {
+    CLOUDFLARE_CIDRS.iter().any(|c| ip_in_cidr(ip, c))
+}
+/// Client identity for rate limiting. Behind our nginx (loopback peer)
+/// X-Real-IP is set by nginx and cannot be spoofed through it; when
+/// that peer is a Cloudflare edge, CF-Connecting-IP is the client.
+/// Direct peers use their socket address; headers they send are ignored.
+fn access_client_ip(remote: Option<std::net::IpAddr>, x_real_ip: Option<&str>,
+                    cf_connecting_ip: Option<&str>) -> String {
+    if let Some(ip) = remote {
+        if ip.is_loopback() {
+            if let Some(x) = x_real_ip {
+                if let Ok(peer) = x.trim().parse::<std::net::IpAddr>() {
+                    if is_cloudflare_ip(peer) {
+                        if let Some(cf) = cf_connecting_ip {
+                            if let Ok(client) = cf.trim().parse::<std::net::IpAddr>() {
+                                return client.to_string();
+                            }
+                        }
+                    }
+                    return peer.to_string();
+                }
+            }
+        }
+        return ip.to_string();
+    }
+    "unknown".to_string()
+}
+fn access_rate_limited(state: &State, client: &str, t: u64) -> Option<u64> {
+    let map = state.access_failures.lock().unwrap();
+    let per_ip = map.get(client)
+        .and_then(|f| access_retry_after(f, t, ACCESS_MAX_FAILURES, ACCESS_WINDOW_SECS));
+    let global = map.get("*")
+        .and_then(|f| access_retry_after(f, t, ACCESS_GLOBAL_MAX_FAILURES, ACCESS_WINDOW_SECS));
+    per_ip.into_iter().chain(global).max()
+}
+fn access_record_failure(state: &State, client: &str, t: u64) {
+    let mut map = state.access_failures.lock().unwrap();
+    // Bound memory under IP-spray: drop entries fully outside the window.
+    if map.len() > 10_000 {
+        map.retain(|_, f| f.iter().any(|x| *x > t.saturating_sub(ACCESS_WINDOW_SECS)));
+    }
+    for key in [client.to_string(), "*".to_string()] {
+        let f = map.entry(key).or_default();
+        f.retain(|x| *x > t.saturating_sub(ACCESS_WINDOW_SECS));
+        f.push(t);
+    }
+}
+fn access_clear_failures(state: &State, client: &str) {
+    state.access_failures.lock().unwrap().remove(client);
+}
+fn redirect_resp(req: Request, location: &str, set_cookie: Option<String>) {
+    let mut resp = Response::empty(StatusCode(303));
+    resp.add_header(Header::from_bytes(&b"Location"[..], location.as_bytes()).unwrap());
+    resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap());
+    if let Some(c) = set_cookie {
+        resp.add_header(Header::from_bytes(&b"Set-Cookie"[..], c.as_bytes()).unwrap());
+    }
+    let _ = req.respond(resp);
 }
 
 // ---------- Object IO ----------
@@ -692,11 +908,19 @@ fn hmac_bytes(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 /// Verify SigV4 (header or presigned query). Returns Perm for the bucket.
+#[allow(dead_code)]
 fn sigv4_auth(state: &State, req: &Request, method_str: &str, path_raw: &str,
               query: &HashMap<String, String>, bucket: Option<&str>) -> Perm {
+    sigv4_auth_with_key(state, req, method_str, path_raw, query, bucket).0
+}
+/// SigV4 verify that also returns the scoped key for prefix enforcement.
+/// Expired/revoked keys fail verification (Perm::None) even with a valid
+/// signature, including SigV4-presigned URLs.
+fn sigv4_auth_with_key(state: &State, req: &Request, method_str: &str, path_raw: &str,
+              query: &HashMap<String, String>, bucket: Option<&str>) -> (Perm, Option<AccessKey>) {
     let (credential, signed_headers, signature, amz_date, payload_hash);
     if let Some(authz) = header(req, "Authorization") {
-        if !authz.starts_with("AWS4-HMAC-SHA256") { return Perm::None; }
+        if !authz.starts_with("AWS4-HMAC-SHA256") { return (Perm::None, None); }
         let mut cred = ""; let mut sh = ""; let mut sig = "";
         for part in authz["AWS4-HMAC-SHA256".len()..].split(',') {
             let part = part.trim();
@@ -718,30 +942,28 @@ fn sigv4_auth(state: &State, req: &Request, method_str: &str, path_raw: &str,
             let _ = exp;
             // amz_date YYYYMMDDTHHMMSSZ -> rough epoch via days; reuse check: signed date + expires > now
             if let Some(signed_epoch) = parse_amz_date(&amz_date) {
-                if signed_epoch + secs < now() { return Perm::None; }
+                if signed_epoch + secs < now() { return (Perm::None, None); }
             }
         }
     } else {
-        return Perm::None;
+        return (Perm::None, None);
     }
     let cred_parts: Vec<&str> = credential.split('/').collect();
-    if cred_parts.len() != 5 { return Perm::None; }
+    if cred_parts.len() != 5 { return (Perm::None, None); }
     let (access_id, date, region) = (cred_parts[0], cred_parts[1], cred_parts[2]);
-    let (secret, perm) = if access_id == "admin" {
-        (state.admin_key(), Perm::Admin)
+    let (secret, perm, access_key) = if access_id == "admin" {
+        (state.admin_key(), Perm::Admin, None)
     } else {
         let keys = state.keys.lock().unwrap();
         match keys.iter().find(|k| k.id == access_id) {
-            Some(k) if !k.secret.is_empty() => {
-                if bucket.map(|b| b != k.bucket).unwrap_or(false) { return Perm::None; }
-                let p = match k.permission.as_str() {
-                    "read" => Perm::Read, "write" => Perm::Write, _ => Perm::ReadWrite };
-                (k.secret.clone(), p)
+            Some(k) if !k.secret.is_empty() && k.is_active() => {
+                if bucket.map(|b| b != k.bucket).unwrap_or(false) { return (Perm::None, None); }
+                (k.secret.clone(), k.perm(), Some(k.clone()))
             }
-            _ => return Perm::None,
+            _ => return (Perm::None, None),
         }
     };
-    if secret.is_empty() { return Perm::None; }
+    if secret.is_empty() { return (Perm::None, None); }
     // Canonical request
     let canonical_uri = if path_raw.is_empty() { "/".to_string() } else { path_raw.to_string() };
     let mut qpairs: Vec<(String, String)> = query.iter()
@@ -768,7 +990,7 @@ fn sigv4_auth(state: &State, req: &Request, method_str: &str, path_raw: &str,
     let k_service = hmac_bytes(&k_region, b"s3");
     let k_signing = hmac_bytes(&k_service, b"aws4_request");
     let expected = hex(&hmac_bytes(&k_signing, string_to_sign.as_bytes()));
-    if expected == signature { perm } else { Perm::None }
+    if expected == signature { (perm, access_key) } else { (Perm::None, None) }
 }
 fn parse_amz_date(s: &str) -> Option<u64> {
     // YYYYMMDDTHHMMSSZ
@@ -929,7 +1151,7 @@ fn file_kind(key: &str) -> &'static str {
     else if k.ends_with(".json") { "JSON file" }
     else { "File" }
 }
-fn html_resp(req: Request, status: u16, body: String) {
+fn html_resp_cache(req: Request, status: u16, body: String, cache_control: &str) {
     let head = req.method() == &Method::Head;
     let len = body.len();
     let mut resp = Response::from_string(if head { String::new() } else { body })
@@ -937,13 +1159,16 @@ fn html_resp(req: Request, status: u16, body: String) {
     for h in cors_headers(&req) { resp.add_header(h); }
     for (k, v) in [
         ("Content-Type", "text/html; charset=utf-8"),
-        ("Cache-Control", "public, max-age=60"),
+        ("Cache-Control", cache_control),
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"),
         ("Content-Security-Policy",
-         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; frame-ancestors 'none'"),
+         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
     ] {
         resp.add_header(Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap());
+    }
+    if cache_control != "public, max-age=60" {
+        resp.add_header(Header::from_bytes(&b"Vary"[..], &b"Cookie"[..]).unwrap());
     }
     resp.add_header(Header::from_bytes(&b"Content-Length"[..], len.to_string().as_bytes()).unwrap());
     let _ = req.respond(resp);
@@ -955,7 +1180,7 @@ a{color:inherit;text-decoration:none}:focus-visible{outline:2px solid var(--brig
 .topbar{position:sticky;top:0;z-index:20;background:rgba(13,13,13,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
 .topbar .wrap{display:flex;align-items:center;gap:12px;padding:10px 24px;max-width:1180px;margin:0 auto}
 .logo{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.01em;white-space:nowrap}
-.mark{flex:none;width:38px;height:38px;border:2px solid var(--bright);border-radius:10px;display:grid;place-items:center;font-weight:800;font-size:14px;color:var(--bright);background:rgba(198,32,50,.10)}
+.mark{flex:none;width:38px;height:38px;display:block}
 .topnav{margin-left:auto;display:flex;gap:6px;flex-wrap:nowrap;white-space:nowrap}.topnav a{padding:8px 12px;border-radius:999px;color:var(--muted);font-size:14px;font-weight:600}.topnav a:hover{color:var(--text);background:var(--elev)}
 header{padding:30px 24px 6px}.wrap{max-width:1180px;margin:0 auto}
 .eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:var(--bright);border:1px solid rgba(224,49,68,.45);background:rgba(198,32,50,.10);padding:6px 10px;border-radius:999px}
@@ -986,8 +1211,12 @@ main{max-width:1180px;margin:0 auto;padding:14px 24px 42px}.crumbs{display:flex;
 .tablewrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface)}
 table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--faint);font-size:12px;text-transform:uppercase;letter-spacing:.06em}td .meta{font-size:12px}tbody tr:hover{background:rgba(255,255,255,.025)}
 footer{max-width:1180px;margin:0 auto;padding:0 24px 34px;color:var(--faint);font-size:13px;line-height:1.6}.hidden{display:none!important}
+.access-wrap{max-width:540px}.access-form{display:grid;gap:14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px}
+.access-form label{display:grid;gap:7px;font-weight:650;font-size:14px}.access-form .hint{color:var(--faint);font-weight:500;font-size:13px;line-height:1.45}
+.access-form input{min-height:46px;background:var(--ink);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:11px 13px;font-size:15px;width:100%}
+.form-error{border:1px solid rgba(224,49,68,.55);background:rgba(198,32,50,.12);border-radius:10px;padding:11px 13px;color:#ffd7dc;font-size:14px;line-height:1.45}
 @media(max-width:640px){.topbar .wrap{padding:9px 14px}header{padding:22px 14px 2px}main{padding:10px 14px 34px}footer{padding:0 14px 28px}
-.toolbar{top:57px;flex-direction:column;align-items:stretch}.toolbar input{flex:none;height:44px}.canonical a{font-size:14px}.chips{margin:0 -2px}.grid{grid-template-columns:1fr}.topnav a{padding:7px 9px;font-size:13px}.topnav a:first-child{display:none}}
+.toolbar{top:57px;flex-direction:column;align-items:stretch}.toolbar input{flex:none;height:44px}.canonical a{font-size:14px}.chips{margin:0 -2px}.grid{grid-template-columns:1fr}.topnav a{padding:7px 9px;font-size:13px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 "#;
 const LIBRARY_JS: &str = r#"
@@ -999,38 +1228,164 @@ function apply(){const needle=(q.value||'').toLowerCase();document.querySelector
  document.querySelectorAll('[data-section]').forEach(sec=>{
   const any=[...sec.querySelectorAll('[data-search]')].some(el=>!el.classList.contains('hidden'));
   sec.classList.toggle('hidden',!any);});}
-q.addEventListener('input',apply);
+if(q){q.addEventListener('input',apply);}
 document.querySelectorAll('[data-filter]').forEach(btn=>btn.addEventListener('click',()=>{
  platform=btn.dataset.filter;document.querySelectorAll('[data-filter]').forEach(b=>b.classList.toggle('on',b===btn));apply();}));
 document.querySelectorAll('[data-copy]').forEach(btn=>btn.addEventListener('click',async()=>{
  try{await navigator.clipboard.writeText(new URL(btn.dataset.copy,location.href).href);btn.textContent='Copied';}
  catch(e){btn.textContent='Copy failed';}setTimeout(()=>btn.textContent='Copy link',1600);}));
 "#;
+const LIBRARY_LOGO_SVG: &str = r###"<svg class="mark" role="img" aria-label="TinyBucket" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<path d="M150 300a362 228 0 0 1 724 0" fill="none" stroke="#A50E16" stroke-width="46"/>
+<path d="M150 300a362 228 0 0 1 724 0" fill="none" stroke="#E31E24" stroke-width="32"/>
+<path d="M132 300h760l-80 428a96 96 0 0 1-96 96H308a96 96 0 0 1-96-96z" fill="#E31E24"/>
+<path d="M640 300h252l-80 428a96 96 0 0 1-96 96h-44z" fill="#A50E16"/>
+<ellipse cx="512" cy="300" rx="400" ry="48" fill="#fff" stroke="#E31E24" stroke-width="18"/>
+<ellipse cx="512" cy="300" rx="316" ry="28" fill="#FF5C5C"/>
+<path d="M512 470c44 76 75 124 75 175a75 75 0 1 1-150 0c0-51 31-99 75-175z" fill="#fff"/>
+<g transform="rotate(-13 268 198)"><path d="M208 112h104l44 44v140H208z" fill="#E9F3FF" stroke="#1D6FEB" stroke-width="7"/><path d="M312 112v44h44" fill="#fff" stroke="#1D6FEB" stroke-width="6"/><path d="M232 190h96M232 224h96M232 258h64" stroke="#0B2A5B" stroke-width="8" stroke-linecap="round"/></g>
+<g><path d="M426 60h128l44 44v180H426z" fill="#fff" stroke="#0B2A5B" stroke-width="7"/><path d="M554 60v44h44" fill="#E9F3FF" stroke="#0B2A5B" stroke-width="6"/><path d="M452 150h120M452 196h120M452 242h120M492 128v136M532 128v136" stroke="#00AEEF" stroke-width="6"/></g>
+<g transform="rotate(13 756 198)"><path d="M696 112h104l44 44v140H696z" fill="#E9F3FF" stroke="#1D6FEB" stroke-width="7"/><path d="M800 112v44h44" fill="#fff" stroke="#1D6FEB" stroke-width="6"/><rect x="724" y="176" width="92" height="78" rx="12" fill="none" stroke="#1D6FEB" stroke-width="7"/><path d="M758 196v38l34-19z" fill="#0B2A5B"/></g>
+</svg>"###;
 fn library_page(title: &str, subtitle: &str, stats: &[(String, String)], body: &str) -> String {
+    library_page_mode(title, subtitle, stats, body, "public")
+}
+fn library_page_mode(title: &str, subtitle: &str, stats: &[(String, String)], body: &str, mode: &str) -> String {
     let mut stats_html = String::new();
     for (v, l) in stats {
         stats_html.push_str(&format!("<div class=\"stat\"><b>{}</b><span>{}</span></div>",
             xml_escape(v), xml_escape(l)));
     }
+    let (eyebrow, footer, logout) = match mode {
+        "private" => ("Private access - unlocked",
+            "TinyBucket library. You are viewing with a private access key: only its bucket and prefix are shown, private objects included.",
+            "<a href=\"/library/access/logout\">Log out</a>"),
+        "access" => ("Private access",
+            "TinyBucket library. Enter a read access key to view its bucket, private objects included. The key is checked on the server and never shown in the page.",
+            ""),
+        _ => ("Public downloads - no login",
+            "TinyBucket public library. Only public buckets and public prefixes are shown. Downloads use the same public object URLs as the S3 API; version.json manifests stay machine-readable.",
+            ""),
+    };
     format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <title>{} - TinyBucket Library</title><meta name=\"description\" content=\"{}\">\
 <style>{}</style></head><body>\
-<div class=\"topbar\"><div class=\"wrap\"><a class=\"logo\" href=\"/library\"><span class=\"mark\">TB</span>TinyBucket Library</a>\
-<nav class=\"topnav\"><a href=\"/library\">All shelves</a><a href=\"/dukani\">Dukani POS</a></nav></div></div>\
-<header><div class=\"wrap\"><span class=\"eyebrow\">Public downloads - no login</span>\
+<div class=\"topbar\"><div class=\"wrap\"><a class=\"logo\" href=\"/library\">{}TinyBucket Library</a>\
+<nav class=\"topnav\"><a href=\"/library\">All shelves</a><a href=\"/library/access\">Private access</a>{}</nav></div></div>\
+<header><div class=\"wrap\"><span class=\"eyebrow\">{}</span>\
 <h1>{}</h1><p class=\"sub\">{}</p><div class=\"stats\">{}</div></div></header><main>{}</main>\
-<footer>TinyBucket public library. Only public buckets and public prefixes are shown. \
-Downloads use the same public object URLs as the S3 API; version.json manifests stay machine-readable.</footer>\
+<footer>{}</footer>\
 <script>{}</script></body></html>",
-        xml_escape(title), xml_escape(subtitle), LIBRARY_CSS,
-        xml_escape(title), xml_escape(subtitle), stats_html, body, LIBRARY_JS)
+        xml_escape(title), xml_escape(subtitle), LIBRARY_CSS, LIBRARY_LOGO_SVG, logout, eyebrow,
+        xml_escape(title), xml_escape(subtitle), stats_html, body, footer, LIBRARY_JS)
+}
+fn library_access_page(req: Request, status: u16, error: Option<&str>, bucket_prefill: &str) {
+    library_access_page_retry(req, status, error, bucket_prefill, None)
+}
+fn library_access_page_retry(req: Request, status: u16, error: Option<&str>, bucket_prefill: &str, retry_after: Option<u64>) {
+    let error_html = error.map(|e| format!(
+        "<div class=\"form-error\" role=\"alert\">{}</div>", xml_escape(e))).unwrap_or_default();
+    let body = format!("<nav class=\"crumbs\"><a href=\"/library\">Library</a><span>/</span><span>Private access</span></nav>\
+<div class=\"access-wrap\"><form class=\"access-form\" method=\"post\" action=\"/library/access\">{}\
+<label>Bucket <span class=\"hint\">Optional - leave blank and the key decides.</span>\
+<input name=\"bucket\" type=\"text\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" value=\"{}\" placeholder=\"my-bucket\"></label>\
+<label>Access key <span class=\"hint\">The full token (id.secret) or the secret alone, as given to you.</span>\
+<input name=\"key\" type=\"password\" autocomplete=\"off\" required placeholder=\"Access key\"></label>\
+<button class=\"btn primary\" type=\"submit\">Unlock shelf</button></form></div>",
+        error_html, xml_escape(bucket_prefill));
+    let page = library_page_mode("Private access",
+        "Enter an access key to see the full shelf it unlocks, private files included.",
+        &[], &body, "access");
+    let mut resp = Response::from_string(page).with_status_code(StatusCode(status));
+    resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap());
+    resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap());
+    if let Some(secs) = retry_after {
+        resp.add_header(Header::from_bytes(&b"Retry-After"[..], secs.to_string().as_bytes()).unwrap());
+    }
+    for h in cors_headers(&req) { resp.add_header(h); }
+    let _ = req.respond(resp);
+}
+fn library_access_post(state: &State, mut req: Request) {
+    let client = access_client_ip(
+        req.remote_addr().map(|a| a.ip()), header(&req, "X-Real-IP").as_deref(),
+        header(&req, "CF-Connecting-IP").as_deref());
+    if let Some(secs) = access_rate_limited(state, &client, now()) {
+        let mins = (secs + 59) / 60;
+        return library_access_page_retry(req, 429,
+            Some(&format!("Too many failed attempts. Try again in {} minute{}.",
+                mins, if mins == 1 { "" } else { "s" })), "", Some(secs));
+    }
+    let body = read_body(&mut req, 65536).unwrap_or_default();
+    let form = parse_query(&String::from_utf8_lossy(&body));
+    let bucket_given = form.get("bucket").map(|v| v.trim().to_string()).unwrap_or_default();
+    let token = form.get("key").or_else(|| form.get("token"))
+        .or_else(|| form.get("access_key")).map(|v| v.trim().to_string()).unwrap_or_default();
+    let found: Option<AccessKey> = {
+        let keys = state.keys.lock().unwrap();
+        let candidate = if let Some((id, secret)) = token.split_once('.') {
+            keys.iter().find(|k| k.id == id
+                && k.secret_hash == sha256_hex(secret.trim().as_bytes()))
+        } else if token.is_empty() {
+            None
+        } else {
+            let hash = sha256_hex(token.as_bytes());
+            keys.iter().find(|k| k.secret_hash == hash)
+        };
+        candidate.filter(|k| k.is_active() && k.perm().can_read()
+            && (bucket_given.is_empty() || bucket_given == k.bucket)).cloned()
+    };
+    let Some(k) = found else {
+        access_record_failure(state, &client, now());
+        // One generic error: never reveal whether bucket/key/permission failed.
+        return library_access_page(req, 401,
+            Some("That access key was not accepted. Check the bucket and key, then try again."),
+            &bucket_given);
+    };
+    access_clear_failures(state, &client);
+    let exp = library_cookie_exp(k.expires, now());
+    let cookie = format!("{}={}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
+        LIBRARY_COOKIE, library_cookie_value(&state.cfg.signing_secret, &k.id, exp),
+        exp.saturating_sub(now()));
+    let dir = if k.prefix.is_empty() || k.prefix.ends_with('/') {
+        k.prefix.clone()
+    } else { format!("{}/", k.prefix) };
+    let location = format!("/library/{}/{}", encode_path(&k.bucket), encode_path(&dir));
+    redirect_resp(req, &location, Some(cookie));
+}
+fn library_access_logout(req: Request) {
+    let cookie = format!("{}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0", LIBRARY_COOKIE);
+    redirect_resp(req, "/library", Some(cookie));
 }
 fn library_index(state: &State, req: Request) {
     let names = public_bucket_names(state);
+    let access = library_access_key(state, &req);
     let mut cards = String::new();
     let mut total_objects = 0usize;
     let mut total_bytes = 0u64;
+    // A valid private-access cookie always shows its bucket card, even when
+    // the bucket is private or only partly public. Counts cover only the
+    // key's prefix, never the rest of the bucket.
+    if let Some(k) = &access {
+        let objs: Vec<ObjectMeta> = state.list_objects(&k.bucket, &k.prefix)
+            .into_iter().filter(|o| k.allows_object(&o.key)).collect();
+        let dir = if k.prefix.is_empty() || k.prefix.ends_with('/') {
+            k.prefix.clone()
+        } else { format!("{}/", k.prefix) };
+        let scope = if k.prefix.is_empty() { "whole bucket".to_string() }
+            else { format!("prefix {}", k.prefix) };
+        let label = if k.label.is_empty() { String::new() }
+            else { format!(" - {}", k.label) };
+        cards.push_str(&format!("<article class=\"card\" data-search=\"{} private access\" data-platform=\"All\">\
+<div class=\"top\"><span class=\"badge\">PRIVATE ACCESS</span><span class=\"badge grey\">{}</span></div>\
+<div class=\"name\">{}</div><div class=\"meta\">{} - {} objects - {}{}<br>Unlocked with your access key{}</div>\
+<div class=\"actions\"><a class=\"btn primary\" href=\"/library/{}/{}\">Open private shelf</a>\
+<a class=\"btn\" href=\"/library/access/logout\">Log out</a></div></article>",
+            xml_escape(&k.bucket), xml_escape(&scope), xml_escape(&pretty_bucket(&k.bucket)),
+            xml_escape(&k.bucket), objs.len(), fmt_bytes(objs.iter().map(|o| o.size).sum()),
+            if k.expires > 0 { format!("<br>Key expires {}", &iso8601(k.expires)[..10]) } else { String::new() },
+            xml_escape(&label), encode_path(&k.bucket), encode_path(&dir)));
+    }
     // Dukani gets its short public shelf first when present.
     if names.iter().any(|n| n == "dukani-pos-ota") {
         let objs = visible_objects(state, "dukani-pos-ota", "");
@@ -1058,37 +1413,64 @@ fn library_index(state: &State, req: Request) {
             xml_escape(&platforms.join(" / ")), public_bucket_url(state, name), encode_path(name)));
     }
     if cards.is_empty() {
-        cards = "<div class=\"empty\">No public buckets yet. Mark a bucket public-read, or publish a public prefix, and it will appear here.</div>".to_string();
+        cards = "<div class=\"empty\">No public buckets yet. Mark a bucket public-read, or publish a public prefix, and it will appear here. Have an access key? Use <a href=\"/library/access\"><b>Private access</b></a>.</div>".to_string();
     }
-    let body = format!("<nav class=\"crumbs\"><a href=\"/library\">Library</a><span>/</span><span>Public shelves</span></nav>\
-<div class=\"toolbar\"><input id=\"q\" type=\"search\" placeholder=\"Search public shelves, versions, platforms...\" aria-label=\"Search library\"></div>\
-<section data-section><h2>Public shelves</h2><div class=\"grid\">{}</div></section>", cards);
+    let body = format!("<nav class=\"crumbs\"><a href=\"/library\">Library</a><span>/</span><span>{}</span></nav>\
+<div class=\"toolbar\"><input id=\"q\" type=\"search\" placeholder=\"Search shelves, versions, platforms...\" aria-label=\"Search library\"></div>\
+<section data-section><h2>{}</h2><div class=\"grid\">{}</div></section>",
+        if access.is_some() { "Shelves" } else { "Public shelves" },
+        if access.is_some() { "Shelves" } else { "Public shelves" }, cards);
     let stats = vec![
         (names.len().to_string(), "public buckets".to_string()),
         (total_objects.to_string(), "public objects".to_string()),
         (fmt_bytes(total_bytes), "stored".to_string()),
     ];
-    html_resp(req, 200, library_page("TinyBucket Library",
-        "Visually browse public buckets like a library - folders, versions, platforms and downloads.",
-        &stats, &body));
+    let (mode, cache, subtitle) = if access.is_some() {
+        ("private", "private, no-store",
+         "Your private shelf is unlocked below, alongside the public shelves.")
+    } else {
+        ("public", "public, max-age=60",
+         "Visually browse public buckets like a library - folders, versions, platforms and downloads.")
+    };
+    html_resp_cache(req, 200, library_page_mode("TinyBucket Library", subtitle, &stats, &body, mode), cache);
 }
 fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
                   base_path: &str, object_base: &str, title_override: Option<&str>) {
-    if !valid_bucket(bucket) || !state.bucket_dir(bucket).is_dir() || !bucket_is_public(state, bucket) {
-        let body = "<div class=\"empty\">This public shelf was not found. It may be private, renamed, or not published yet.</div>\
+    // A valid tb_access cookie for THIS bucket unlocks the full shelf
+    // (private objects included) within the key's prefix.
+    let access = library_access_key(state, &req).filter(|k| k.bucket == bucket);
+    let access_view = access.is_some();
+    if !valid_bucket(bucket) || !state.bucket_dir(bucket).is_dir()
+        || (!bucket_is_public(state, bucket) && !access_view) {
+        let body = "<div class=\"empty\">This shelf was not found. It may be private, renamed, or not published yet. Have an access key? Use <a href=\"/library/access\"><b>Private access</b></a>.</div>\
 <p><a class=\"btn\" href=\"/library\">Back to library</a></p>".to_string();
-        return html_resp(req, 404, library_page("Shelf not found", "TinyBucket public library", &[], &body));
+        return html_resp_cache(req, 404, library_page("Shelf not found", "TinyBucket library", &[], &body), "no-store");
     }
     let prefix = if prefix.is_empty() || prefix.ends_with('/') {
         prefix.to_string()
     } else { format!("{}/", prefix) };
-    let objects = visible_objects(state, bucket, &prefix);
+    let objects: Vec<ObjectMeta> = match &access {
+        Some(k) => state.list_objects(bucket, &prefix).into_iter()
+            .filter(|o| k.allows_object(&o.key)).collect(),
+        None => visible_objects(state, bucket, &prefix),
+    };
     if !prefix.is_empty() && objects.is_empty() {
-        let body = format!("<div class=\"empty\">Nothing public under <b>{}</b> in {}.</div>\
+        // An unlocked-but-empty folder inside the key's scope is a real
+        // shelf (e.g. right after login), not a 404.
+        let empty_ok = access.as_ref().map(|k| {
+            if k.prefix.is_empty() { return true; }
+            let dir = if k.prefix.ends_with('/') { k.prefix.clone() }
+                else { format!("{}/", k.prefix) };
+            prefix.starts_with(&dir) || dir.starts_with(&prefix)
+        }).unwrap_or(false);
+        if !empty_ok {
+            let body = format!("<div class=\"empty\">Nothing {} under <b>{}</b> in {}.</div>\
 <p><a class=\"btn\" href=\"{}\">Back to shelf</a></p>",
-            xml_escape(&prefix), xml_escape(bucket),
-            if base_path.is_empty() { "/".to_string() } else { format!("{}/", base_path) });
-        return html_resp(req, 404, library_page("Folder not found", "TinyBucket public library", &[], &body));
+                if access_view { "in your access scope" } else { "public" },
+                xml_escape(&prefix), xml_escape(bucket),
+                if base_path.is_empty() { "/".to_string() } else { format!("{}/", base_path) });
+            return html_resp_cache(req, 404, library_page("Folder not found", "TinyBucket library", &[], &body), "no-store");
+        }
     }
     let title = title_override.map(|s| s.to_string())
         .unwrap_or_else(|| format!("{} Library", pretty_bucket(bucket)));
@@ -1143,24 +1525,37 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
         let platform = platform_for(&o.key);
         let file = o.key.rsplit('/').next().unwrap_or(&o.key);
         let version = detect_version(&o.key).unwrap_or_else(|| "latest".to_string());
+        let visibility = if access_view {
+            format!("<span class=\"fact\">{}</span>",
+                if public_allowed(state, bucket, &o.key) { "Public" } else { "Private" })
+        } else { String::new() };
         format!("<article class=\"card\" data-search=\"{} {} {} {}\" data-platform=\"{}\">\
 <div class=\"top\"><span class=\"picon\">{}</span><span class=\"badge grey\">{}</span></div>\
 <div class=\"name\">{}</div><div class=\"meta\">{}</div>\
-<div class=\"facts\"><span class=\"fact\">{}</span><span class=\"fact\">{}</span><span class=\"fact\">{}</span><span class=\"fact\">Updated {}</span></div>\
+<div class=\"facts\"><span class=\"fact\">{}</span><span class=\"fact\">{}</span><span class=\"fact\">{}</span><span class=\"fact\">Updated {}</span>{}</div>\
 <div class=\"actions\"><a class=\"btn primary\" href=\"{}\" download>Download</a>\
 <button class=\"btn\" data-copy=\"{}\">Copy link</button></div></article>",
             xml_escape(&o.key), platform, xml_escape(&version), xml_escape(file), platform,
             platform_icon(platform), xml_escape(badge), xml_escape(file), xml_escape(&o.key),
             platform, file_kind(&o.key), fmt_bytes(o.size),
-            &iso8601(o.modified)[..10],
+            &iso8601(o.modified)[..10], visibility,
             object_link(&o.key), object_link(&o.key))
     };
 
     let mut body = String::new();
     body.push_str(&crumbs);
-    body.push_str(&format!("<div class=\"canonical\"><span class=\"lbl\">Public bucket</span>\
+    if let Some(k) = &access {
+        let scope = if k.prefix.is_empty() { "whole bucket".to_string() }
+            else { format!("prefix {}", k.prefix) };
+        body.push_str(&format!("<div class=\"canonical\"><span class=\"lbl\">Private access</span>\
+<span>{} - {}{}</span><a class=\"btn\" href=\"/library/access/logout\">Log out</a></div>",
+            xml_escape(bucket), xml_escape(&scope),
+            if k.expires > 0 { format!(" - key expires {}", &iso8601(k.expires)[..10]) } else { String::new() }));
+    } else {
+        body.push_str(&format!("<div class=\"canonical\"><span class=\"lbl\">Public bucket</span>\
 <a href=\"{0}\">{0}</a><button class=\"btn\" data-copy=\"{0}\">Copy link</button></div>",
-        public_bucket_url(state, bucket)));
+            public_bucket_url(state, bucket)));
+    }
     body.push_str(&format!("<div class=\"toolbar\"><input id=\"q\" type=\"search\" placeholder=\"Search versions, platforms, files...\" aria-label=\"Search this shelf\">{}</div>", chips));
 
     // Latest release shelf first.
@@ -1214,7 +1609,7 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
     // All files under this prefix (manifests, latest pointers, everything).
     body.push_str("<section data-section><div class=\"sec-head\"><h2>All files</h2><span class=\"hint\">Manifests and latest pointers included</span></div>");
     if objects.is_empty() {
-        body.push_str("<div class=\"empty\">This public shelf is empty.</div>");
+        body.push_str(if access_view { "<div class=\"empty\">Nothing here yet in your access scope.</div>" } else { "<div class=\"empty\">This public shelf is empty.</div>" });
     } else {
         body.push_str("<div class=\"tablewrap\"><table><thead><tr><th>File</th><th>Platform</th><th>Size</th><th>Updated</th><th></th></tr></thead><tbody>");
         let mut sorted: Vec<&ObjectMeta> = objects.iter().collect();
@@ -1222,12 +1617,18 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
         for o in sorted {
             let platform = platform_for(&o.key);
             let version = detect_version(&o.key).unwrap_or_else(|| "latest".to_string());
+            let visibility = if access_view {
+                if public_allowed(state, bucket, &o.key) { "Public" } else { "Private" }
+            } else { "" };
             body.push_str(&format!("<tr data-search=\"{} {} {}\" data-platform=\"{}\">\
-<td><div class=\"name\">{}</div><div class=\"meta\">{}</div></td><td>{}<div class=\"meta\">v{}</div></td>\
+<td><div class=\"name\">{}</div><div class=\"meta\">{}</div></td><td>{}<div class=\"meta\">v{}{}</div></td>\
 <td>{}</td><td>{}</td><td><a class=\"btn\" href=\"{}\" download>Download</a></td></tr>",
                 xml_escape(&o.key), platform, xml_escape(&version), platform,
                 xml_escape(o.key.rsplit('/').next().unwrap_or(&o.key)), xml_escape(&o.key),
-                platform, xml_escape(&version), fmt_bytes(o.size), &iso8601(o.modified)[..10],
+                platform, xml_escape(&version),
+                if visibility.is_empty() { String::new() }
+                else { format!(" <span class=\"badge grey\">{}</span>", visibility) },
+                fmt_bytes(o.size), &iso8601(o.modified)[..10],
                 object_link(&o.key)));
         }
         body.push_str("</tbody></table></div>");
@@ -1235,7 +1636,13 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
     body.push_str("</section>");
     let _ = immediate;
 
-    let subtitle = if prefix.is_empty() {
+    let subtitle = if access_view {
+        if prefix.is_empty() {
+            format!("{} - private access unlocked: full shelf within your key's scope, private files included.", bucket)
+        } else {
+            format!("{} / {} - private access unlocked, private files included.", bucket, prefix)
+        }
+    } else if prefix.is_empty() {
         format!("{} - browse folders, versions and platforms. Public downloads, no login.", bucket)
     } else {
         format!("{} / {} - public downloads, no login.", bucket, prefix)
@@ -1247,7 +1654,10 @@ fn library_browse(state: &State, req: Request, bucket: &str, prefix: &str,
         (folders.len().to_string(), "folders".to_string()),
         (fmt_bytes(total_bytes), "stored here".to_string()),
     ];
-    html_resp(req, 200, library_page(&title, &subtitle, &stats, &body));
+    let (mode, cache) = if access_view {
+        ("private", "private, no-store")
+    } else { ("public", "public, max-age=60") };
+    html_resp_cache(req, 200, library_page_mode(&title, &subtitle, &stats, &body, mode), cache);
 }
 fn library_json(state: &State, req: Request, bucket: Option<&str>, prefix: &str) {
     if let Some(bucket) = bucket {
@@ -1328,8 +1738,10 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
     }
     let bucket = seg[0].clone();
     if !valid_bucket(&bucket) { return s3_error(req, 400, "InvalidBucketName", "invalid bucket"); }
-    let perm_sig = sigv4_auth(&state, &req, &method_str, &path_raw, &query, Some(&bucket));
-    let perm = if perm_sig == Perm::None { auth(&state, &req, Some(&bucket)) } else { perm_sig };
+    let (perm_sig, key_sig) = sigv4_auth_with_key(&state, &req, &method_str, &path_raw, &query, Some(&bucket));
+    let (perm, access_key) = if perm_sig == Perm::None {
+        auth_with_key(&state, &req, Some(&bucket))
+    } else { (perm_sig, key_sig) };
 
     // Bucket-level operations
     if seg.len() == 1 {
@@ -1348,6 +1760,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             Method::Put => {
                 if perm != Perm::Admin { return s3_error(req, 403, "AccessDenied", "admin required"); }
                 let _ = fs::create_dir_all(state.objects_dir(&bucket));
+                state.ensure_bucket_config(&bucket);
                 let mut resp = Response::empty(StatusCode(200));
                 for h in cors_headers(&req) { resp.add_header(h); }
                 resp.add_header(Header::from_bytes(&b"Location"[..], format!("/{}", bucket).as_bytes()).unwrap());
@@ -1383,7 +1796,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 if !perm.can_read() { return s3_error(req, 403, "AccessDenied", "read required"); }
                 let prefix = query.get("prefix").cloned().unwrap_or_default();
                 let mut xml = String::new();
-                for v in state.all_versions(&bucket, &prefix) {
+                for v in filter_key_prefix(state.all_versions(&bucket, &prefix), &access_key, |v| &v.key) {
                     if v.delete_marker {
                         xml.push_str(&format!("<DeleteMarker><Key>{}</Key><VersionId>{}</VersionId><IsLatest>true</IsLatest><LastModified>{}</LastModified></DeleteMarker>",
                             xml_escape(&v.key), v.version_id, iso8601(v.modified)));
@@ -1403,6 +1816,10 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 for chunk in body.split("<Key>").skip(1) {
                     if let Some(end) = chunk.find("</Key>") {
                         let key = xml_unescape(&chunk[..end]);
+                        if !key_prefix_allows(&access_key, &key) {
+                            deleted.push_str(&format!("<Error><Key>{}</Key><Code>AccessDenied</Code></Error>", xml_escape(&key)));
+                            continue;
+                        }
                         if let Some(m) = state.latest_meta(&bucket, &key, None) {
                             if !is_locked(&m) {
                                 let (d, mp) = state.object_paths(&bucket, &key, &m.version_id);
@@ -1427,7 +1844,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 let delimiter = query.get("delimiter").cloned().unwrap_or_default();
                 let max_keys: usize = query.get("max-keys").and_then(|v| v.parse().ok()).unwrap_or(1000);
                 let token = query.get("continuation-token").cloned().unwrap_or_default();
-                let all = state.list_objects(&bucket, &prefix);
+                let all = filter_key_prefix(state.list_objects(&bucket, &prefix), &access_key, |o| &o.key);
                 let mut contents = String::new();
                 let mut prefixes: Vec<String> = Vec::new();
                 let mut count = 0usize;
@@ -1466,7 +1883,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
     let key = seg[1..].join("/");
     // Multipart S3 style
     if method == Method::Post && query.contains_key("uploads") {
-        if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+        if !perm.can_write() || !key_prefix_allows(&access_key, &key) { return s3_error(req, 403, "AccessDenied", "write required"); }
         let upload_id = random_hex(16);
         let dir = state.cfg.data_dir.join("multipart").join(&upload_id);
         let _ = fs::create_dir_all(dir.join("parts"));
@@ -1479,7 +1896,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             xml_escape(&bucket), xml_escape(&key), upload_id));
     }
     if let Some(upload_id) = query.get("uploadId").cloned() {
-        if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+        if !perm.can_write() || !key_prefix_allows(&access_key, &key) { return s3_error(req, 403, "AccessDenied", "write required"); }
         if !upload_id.chars().all(|c| c.is_ascii_hexdigit()) {
             return s3_error(req, 400, "InvalidArgument", "bad uploadId");
         }
@@ -1487,6 +1904,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
         let meta: Option<MultipartMeta> = fs::read_to_string(dir.join("meta.json")).ok()
             .and_then(|s| serde_json::from_str(&s).ok());
         let Some(meta) = meta else { return s3_error(req, 404, "NoSuchUpload", "upload not found"); };
+        if !key_prefix_allows(&access_key, &meta.key) { return s3_error(req, 403, "AccessDenied", "write required"); }
         if method == Method::Put {
             let Some(part) = query.get("partNumber").and_then(|v| v.parse::<u32>().ok()) else {
                 return s3_error(req, 400, "InvalidArgument", "partNumber required");
@@ -1564,6 +1982,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
     }
 
     if query.contains_key("tagging") {
+        if !key_prefix_allows(&access_key, &key) { return s3_error(req, 403, "AccessDenied", "access denied"); }
         let Some(mut meta) = state.latest_meta(&bucket, &key, None) else {
             return s3_error(req, 404, "NoSuchKey", "object not found");
         };
@@ -1602,7 +2021,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
     }
     match method {
         Method::Put => {
-            if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+            if !perm.can_write() || !key_prefix_allows(&access_key, &key) { return s3_error(req, 403, "AccessDenied", "write required"); }
             if !state.bucket_dir(&bucket).is_dir() {
                 return s3_error(req, 404, "NoSuchBucket", "bucket not found");
             }
@@ -1612,6 +2031,12 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
                 let Some((sb, sk)) = src.split_once('/') else {
                     return s3_error(req, 400, "InvalidArgument", "bad copy source");
                 };
+                // A scoped key may only copy from inside its own scope
+                // (or from a public source); admin is unrestricted.
+                if perm != Perm::Admin && !public_allowed(&state, sb, sk)
+                    && !(sb == bucket && key_prefix_allows(&access_key, sk)) {
+                    return s3_error(req, 403, "AccessDenied", "copy source outside key scope");
+                }
                 let Some(m) = state.latest_meta(sb, sk, None) else {
                     return s3_error(req, 404, "NoSuchKey", "copy source not found");
                 };
@@ -1653,7 +2078,10 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             }
         }
         Method::Get | Method::Head => {
-            if !perm.can_read() && !public_allowed(&state, &bucket, &key) {
+            let allowed = (perm.can_read() && key_prefix_allows(&access_key, &key))
+                || public_allowed(&state, &bucket, &key)
+                || library_cookie_allows(&state, &req, &bucket, &key);
+            if !allowed {
                 return s3_error(req, 403, "AccessDenied", "read required");
             }
             let version = query.get("versionId").map(|v| v.as_str());
@@ -1699,7 +2127,7 @@ fn handle_s3(state: Arc<State>, mut req: Request, seg: Vec<String>,
             let _ = req.respond(resp);
         }
         Method::Delete => {
-            if !perm.can_write() { return s3_error(req, 403, "AccessDenied", "write required"); }
+            if !perm.can_write() || !key_prefix_allows(&access_key, &key) { return s3_error(req, 403, "AccessDenied", "write required"); }
             if let Some(m) = state.latest_meta(&bucket, &key, query.get("versionId").map(|v| v.as_str())) {
                 if is_locked(&m) { return s3_error(req, 403, "ObjectLocked", "object locked (retention/legal hold)"); }
             }
@@ -1851,9 +2279,18 @@ fn handle(state: Arc<State>, mut req: Request) {
             "expires_in_hours": 24, "deleted_after_first_download": true
         }));
     }
+    // Library private access: enter a scoped key, get a signed cookie.
+    if seg == ["library", "access"] && method == Method::Post {
+        return library_access_post(&state, req);
+    }
     // Public visual library (GET/HEAD only; writes still go to S3/API).
     if matches!(method, Method::Get | Method::Head) && seg.first().map(|s| s.as_str()) == Some("library") {
         if seg.len() == 1 { return library_index(&state, req); }
+        if seg[1] == "access" {
+            if seg.len() == 2 { return library_access_page(req, 200, None, ""); }
+            if seg.len() == 3 && seg[2] == "logout" { return library_access_logout(req); }
+            return library_access_page(req, 404, None, "");
+        }
         let bucket = seg[1].clone();
         let prefix = seg[2..].join("/");
         let base = format!("/library/{}", bucket);
@@ -1889,8 +2326,12 @@ fn handle(state: Arc<State>, mut req: Request) {
             && !bucket_is_public(&state, &bucket)
             && (key.is_empty() || path_raw.ends_with('/'))
         {
-            // Browser folder visit to a private bucket: plain 404, no listing.
-            return library_browse(&state, req, &bucket, &key, "", "", None);
+            // Browser folder visit to a private bucket: library browse
+            // shows the shelf only with a valid private-access cookie,
+            // otherwise a plain 404 with no listing.
+            let is_vhost = vhost.as_deref() == Some(bucket.as_str());
+            let base = if is_vhost { String::new() } else { format!("/{}", bucket) };
+            return library_browse(&state, req, &bucket, &key, &base, &base, None);
         }
         if valid_bucket(&bucket) && state.bucket_dir(&bucket).is_dir()
             && bucket_is_public(&state, &bucket)
@@ -1900,8 +2341,14 @@ fn handle(state: Arc<State>, mut req: Request) {
                     .map(|m| !m.delete_marker).unwrap_or(false);
             let prefix = if key.is_empty() { String::new() }
                 else { format!("{}/", key.trim_end_matches('/')) };
+            let access = library_access_key(&state, &req).filter(|k| k.bucket == bucket);
             let is_folder = key.is_empty()
-                || !visible_objects(&state, &bucket, &prefix).is_empty();
+                || !visible_objects(&state, &bucket, &prefix).is_empty()
+                || access.as_ref().map(|k| {
+                    state.list_objects(&bucket, &prefix).iter().any(|o| k.allows_object(&o.key))
+                        || (!k.prefix.is_empty()
+                            && (prefix.starts_with(&k.prefix) || k.prefix.starts_with(&prefix)))
+                }).unwrap_or(false);
             if !exact_object && is_folder {
                 let is_vhost = vhost.as_deref() == Some(bucket.as_str());
                 let base = if is_vhost { String::new() } else { format!("/{}", bucket) };
@@ -1939,7 +2386,7 @@ fn handle(state: Arc<State>, mut req: Request) {
     if seg == ["api", "buckets"] {
         match method {
             Method::Get => {
-                let perm = auth(&state, &req, None);
+                let (perm, access_key) = auth_with_key(&state, &req, None);
                 if perm == Perm::None { return err(req, 403, "auth required"); }
                 let mut names = Vec::new();
                 if let Ok(rd) = fs::read_dir(state.cfg.data_dir.join("buckets")) {
@@ -1955,11 +2402,21 @@ fn handle(state: Arc<State>, mut req: Request) {
                 }
                 names.sort();
                 let list: Vec<_> = names.iter().map(|n| {
-                    let objs = state.list_objects(n, "");
+                    let objs = filter_key_prefix(state.list_objects(n, ""), &access_key, |o| &o.key);
                     let cfg = state.bucket_config(n);
+                    // Admin/scoped list must say WHY a bucket may not show
+                    // in /library: private buckets are admin-only, partly
+                    // public ones expose only their public prefixes.
+                    let visibility = if cfg.public_read { "public" }
+                        else if !cfg.public_prefixes.is_empty() { "partial" }
+                        else { "private" };
                     serde_json::json!({"name": n, "objects": objs.len(),
                         "bytes": objs.iter().map(|o| o.size).sum::<u64>(),
-                        "versioning": cfg.versioning, "public_read": cfg.public_read})
+                        "versioning": cfg.versioning, "public_read": cfg.public_read,
+                        "public_prefixes": cfg.public_prefixes,
+                        "library_visible": cfg.public_read || !cfg.public_prefixes.is_empty(),
+                        "visibility": visibility,
+                        "config_present": state.bucket_dir(n).join("config.json").exists()})
                 }).collect();
                 return json(req, 200, serde_json::json!({"buckets": list}));
             }
@@ -1970,7 +2427,12 @@ fn handle(state: Arc<State>, mut req: Request) {
                 let name = v["name"].as_str().unwrap_or("").to_string();
                 if !valid_bucket(&name) { return err(req, 400, "invalid bucket name (lowercase, digits, -, 3-63)"); }
                 let _ = fs::create_dir_all(state.objects_dir(&name));
-                return json(req, 201, serde_json::json!({"name": name, "created": true}));
+                state.ensure_bucket_config(&name);
+                let cfg = state.bucket_config(&name);
+                return json(req, 201, serde_json::json!({"name": name, "created": true,
+                    "public_read": cfg.public_read, "public_prefixes": cfg.public_prefixes,
+                    "library_visible": cfg.public_read || !cfg.public_prefixes.is_empty(),
+                    "note": "New buckets are private by default and appear in /library only after public_read or a public prefix is set."}));
             }
             _ => return err(req, 405, "method not allowed"),
         }
@@ -2014,9 +2476,11 @@ fn handle(state: Arc<State>, mut req: Request) {
     }
     if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "versions" && method == Method::Get {
         let bucket = seg[2].clone();
-        if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+        let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+        if !perm.can_read() { return err(req, 403, "read required"); }
         let prefix = query.get("prefix").cloned().unwrap_or_default();
-        return json(req, 200, serde_json::json!({"bucket": bucket, "versions": state.all_versions(&bucket, &prefix)}));
+        let versions = filter_key_prefix(state.all_versions(&bucket, &prefix), &access_key, |v| &v.key);
+        return json(req, 200, serde_json::json!({"bucket": bucket, "versions": versions}));
     }
 
     if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "policy" {
@@ -2043,13 +2507,14 @@ fn handle(state: Arc<State>, mut req: Request) {
         let dir = state.bucket_dir(&bucket).join("snapshots");
         match method {
             Method::Post => {
-                if !auth(&state, &req, Some(&bucket)).can_write() { return err(req, 403, "write required"); }
+                let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+                if !perm.can_write() { return err(req, 403, "write required"); }
                 let body = read_body(&mut req, 65536).unwrap_or_default();
                 let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let name = v["name"].as_str().unwrap_or("").to_string();
                 let prefix = v["prefix"].as_str().unwrap_or("").to_string();
                 let id = format!("{}-{}", now(), random_hex(4));
-                let objs = state.list_objects(&bucket, &prefix);
+                let objs = filter_key_prefix(state.list_objects(&bucket, &prefix), &access_key, |o| &o.key);
                 let manifest = serde_json::json!({"id": id, "name": name, "bucket": bucket,
                     "prefix": prefix, "created": now(),
                     "objects": objs.iter().map(|o| serde_json::json!({"key": o.key, "size": o.size,
@@ -2060,12 +2525,21 @@ fn handle(state: Arc<State>, mut req: Request) {
                 return json(req, 201, manifest);
             }
             Method::Get => {
-                if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+                let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+                if !perm.can_read() { return err(req, 403, "read required"); }
                 let mut out = Vec::new();
                 if let Ok(rd) = fs::read_dir(&dir) {
                     for e in rd.flatten() {
                         if let Ok(t) = fs::read_to_string(e.path()) {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                                // Prefix-scoped keys only see snapshots taken
+                                // inside their own scope.
+                                if let Some(k) = &access_key {
+                                    if !k.prefix.is_empty()
+                                        && !v["prefix"].as_str().unwrap_or("").starts_with(&k.prefix) {
+                                        continue;
+                                    }
+                                }
                                 out.push(serde_json::json!({"id": v["id"], "name": v["name"],
                                     "created": v["created"], "total_bytes": v["total_bytes"],
                                     "objects": v["objects"].as_array().map(|a| a.len()).unwrap_or(0)}));
@@ -2085,9 +2559,24 @@ fn handle(state: Arc<State>, mut req: Request) {
         let file = state.bucket_dir(&bucket).join("snapshots").join(format!("{}.json", id));
         match method {
             Method::Get => {
-                if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+                let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+                if !perm.can_read() { return err(req, 403, "read required"); }
                 match fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
-                    Some(v) => return json(req, 200, v),
+                    Some(mut v) => {
+                        if let Some(k) = &access_key {
+                            if !k.prefix.is_empty() {
+                                if let Some(objs) = v["objects"].as_array() {
+                                    let kept: Vec<serde_json::Value> = objs.iter()
+                                        .filter(|o| k.allows_object(o["key"].as_str().unwrap_or("")))
+                                        .cloned().collect();
+                                    v["total_bytes"] = serde_json::json!(
+                                        kept.iter().map(|o| o["size"].as_u64().unwrap_or(0)).sum::<u64>());
+                                    v["objects"] = serde_json::json!(kept);
+                                }
+                            }
+                        }
+                        return json(req, 200, v);
+                    }
                     None => return err(req, 404, "snapshot not found"),
                 }
             }
@@ -2378,7 +2867,8 @@ fn handle(state: Arc<State>, mut req: Request) {
             Method::Get => {
                 let keys = state.keys.lock().unwrap();
                 let list: Vec<_> = keys.iter().map(|k| serde_json::json!({
-                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created, "quota_bytes": k.quota_bytes, "requests": k.requests, "flagged": k.flagged, "generation": k.generation.max(1), "rotated": k.rotated
+                    "id": k.id, "bucket": k.bucket, "permission": k.permission, "created": k.created, "quota_bytes": k.quota_bytes, "requests": k.requests, "flagged": k.flagged, "generation": k.generation.max(1), "rotated": k.rotated,
+                    "label": k.label, "prefix": k.prefix, "expires": k.expires, "revoked": k.revoked
                 })).collect();
                 return json(req, 200, serde_json::json!({"keys": list}));
             }
@@ -2393,16 +2883,39 @@ fn handle(state: Arc<State>, mut req: Request) {
                 if !["read", "write", "readwrite"].contains(&permission.as_str()) {
                     return err(req, 400, "permission must be read|write|readwrite");
                 }
+                let label: String = v["label"].as_str().unwrap_or("").trim().chars().take(200).collect();
+                let prefix = v["prefix"].as_str().unwrap_or("").trim().to_string();
+                if !valid_key_prefix(&prefix) {
+                    return err(req, 400, "prefix must not start with / or contain ..");
+                }
+                // expires_at (unix) wins; else expires_in_days (0/absent = never).
+                let expires = if !v["expires_at"].is_null() {
+                    match v["expires_at"].as_u64() {
+                        Some(x) => x,
+                        None => return err(req, 400, "expires_at must be a unix timestamp"),
+                    }
+                } else if !v["expires_in_days"].is_null() {
+                    match v["expires_in_days"].as_u64() {
+                        Some(0) => 0,
+                        Some(days) => match days.checked_mul(86400) {
+                            Some(secs) => now().saturating_add(secs),
+                            None => return err(req, 400, "expires_in_days too large"),
+                        },
+                        None => return err(req, 400, "expires_in_days must be a number of days"),
+                    }
+                } else { 0 };
                 let id = format!("tb_{}", random_hex(8));
                 let secret = random_hex(24);
                 state.keys.lock().unwrap().push(AccessKey {
                     id: id.clone(), secret_hash: sha256_hex(secret.as_bytes()), secret: secret.clone(),
                     bucket: bucket.clone(), permission: permission.clone(), created: now(), quota_bytes: v["quota_bytes"].as_u64().unwrap_or(0), requests: 0, flagged: false, generation: 1, rotated: 0,
+                    label: label.clone(), prefix: prefix.clone(), expires, revoked: false,
                 });
                 state.save_keys();
                 return json(req, 201, serde_json::json!({
                     "token": format!("{}.{}", id, secret), "id": id, "secret": secret, "bucket": bucket, "permission": permission, "flagged": false, "generation": 1,
-                    "note": "secret shown once; use Authorization: Bearer <token> (id.secret) or Bearer <secret>"
+                    "label": label, "prefix": prefix, "expires": expires, "revoked": false,
+                    "note": "secret shown once; use Authorization: Bearer <token> (id.secret) or Bearer <secret>; read keys can also unlock /library/access"
                 }));
             }
             _ => return err(req, 405, "method not allowed"),
@@ -2413,6 +2926,27 @@ fn handle(state: Arc<State>, mut req: Request) {
         state.keys.lock().unwrap().retain(|k| k.id != seg[2]);
         state.save_keys();
         return json(req, 200, serde_json::json!({"deleted": seg[2]}));
+    }
+    // Revoke: record kept (audit/history), key authenticates nowhere,
+    // including live library cookies issued from it.
+    if seg.len() == 4 && seg[0] == "api" && seg[1] == "keys" && seg[3] == "revoke" && method == Method::Post {
+        if auth(&state, &req, None) != Perm::Admin { return err(req, 403, "admin required"); }
+        let found = {
+            let mut keys = state.keys.lock().unwrap();
+            match keys.iter_mut().find(|k| k.id == seg[2]) {
+                Some(k) => {
+                    k.revoked = true;
+                    Some(serde_json::json!({"id": k.id, "bucket": k.bucket,
+                        "permission": k.permission, "label": k.label,
+                        "prefix": k.prefix, "expires": k.expires, "revoked": true}))
+                }
+                None => None,
+            }
+        };
+        match found {
+            Some(v) => { state.save_keys(); return json(req, 200, v); }
+            None => return err(req, 404, "key not found"),
+        }
     }
     // Flagged-key rotation: only keys flagged as shown/shared/exposed
     // may be rotated. Rotation generates a new secret (generation + 1),
@@ -2521,10 +3055,15 @@ fn handle(state: Arc<State>, mut req: Request) {
         let key = v["key"].as_str().unwrap_or("").to_string();
         let ttl = v["expires_in"].as_u64().unwrap_or(3600).min(7 * 24 * 3600);
         if !valid_bucket(&bucket) || key.is_empty() { return err(req, 400, "bucket and key required"); }
-        let perm = auth(&state, &req, Some(&bucket));
-        let allowed = if m == "GET" || m == "HEAD" { perm.can_read() } else { perm.can_write() };
+        let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+        let allowed = (if m == "GET" || m == "HEAD" { perm.can_read() } else { perm.can_write() })
+            && key_prefix_allows(&access_key, &key);
         if !allowed { return err(req, 403, "not allowed to presign this"); }
-        let expires = now() + ttl;
+        // A presigned URL never outlives the key that minted it.
+        let mut expires = now() + ttl;
+        if let Some(k) = &access_key {
+            if k.expires > 0 { expires = expires.min(k.expires); }
+        }
         let sig = state.sign(&m, &bucket, &key, expires);
         let url = format!("/api/buckets/{}/objects/{}?expires={}&sig={}",
             bucket, url_encode(&key), expires, sig);
@@ -2534,11 +3073,12 @@ fn handle(state: Arc<State>, mut req: Request) {
     // Multipart initiate: POST /api/buckets/:b/multipart
     if seg.len() == 4 && seg[0] == "api" && seg[1] == "buckets" && seg[3] == "multipart" && method == Method::Post {
         let bucket = seg[2].clone();
-        if !auth(&state, &req, Some(&bucket)).can_write() { return err(req, 403, "write required"); }
         let body = read_body(&mut req, 65536).unwrap_or_default();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         let key = v["key"].as_str().unwrap_or("").to_string();
         if key.is_empty() { return err(req, 400, "key required"); }
+        let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+        if !perm.can_write() || !key_prefix_allows(&access_key, &key) { return err(req, 403, "write required"); }
         let upload_id = random_hex(16);
         let dir = state.cfg.data_dir.join("multipart").join(&upload_id);
         let _ = fs::create_dir_all(dir.join("parts"));
@@ -2558,7 +3098,8 @@ fn handle(state: Arc<State>, mut req: Request) {
         let meta: Option<MultipartMeta> = fs::read_to_string(dir.join("meta.json")).ok()
             .and_then(|s| serde_json::from_str(&s).ok());
         let Some(meta) = meta else { return err(req, 404, "upload not found"); };
-        if !auth(&state, &req, Some(&meta.bucket)).can_write() { return err(req, 403, "write required"); }
+        let (perm, access_key) = auth_with_key(&state, &req, Some(&meta.bucket));
+        if !perm.can_write() || !key_prefix_allows(&access_key, &meta.key) { return err(req, 403, "write required"); }
 
         if seg.len() == 5 && seg[3] == "parts" && method == Method::Put {
             let Ok(part) = seg[4].parse::<u32>() else { return err(req, 400, "bad part number"); };
@@ -2652,9 +3193,12 @@ fn handle(state: Arc<State>, mut req: Request) {
         if !valid_bucket(&bucket) { return err(req, 400, "invalid bucket"); }
         if seg.len() == 4 {
             if method != Method::Get { return err(req, 405, "method not allowed"); }
-            if !auth(&state, &req, Some(&bucket)).can_read() { return err(req, 403, "read required"); }
+            let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+            if !perm.can_read() { return err(req, 403, "read required"); }
             let prefix = query.get("prefix").cloned().unwrap_or_default();
-            let objs = state.list_objects(&bucket, &prefix);
+            // Parent-dir listing is allowed; results stay inside the
+            // key's prefix.
+            let objs = filter_key_prefix(state.list_objects(&bucket, &prefix), &access_key, |o| &o.key);
             return json(req, 200, serde_json::json!({"bucket": bucket, "objects": objs}));
         }
         let key = seg[4..].join("/");
@@ -2662,7 +3206,8 @@ fn handle(state: Arc<State>, mut req: Request) {
         let method_str = format!("{:?}", method).to_uppercase();
         match method {
             Method::Put => {
-                let allowed = auth(&state, &req, Some(&bucket)).can_write()
+                let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+                let allowed = (perm.can_write() && key_prefix_allows(&access_key, &key))
                     || presigned_ok(&state, "PUT", &bucket, &key, &query);
                 if !allowed { return err(req, 403, "write required"); }
                 if !state.bucket_dir(&bucket).is_dir() { return err(req, 404, "bucket not found"); }
@@ -2683,8 +3228,10 @@ fn handle(state: Arc<State>, mut req: Request) {
                 }
             }
             Method::Get | Method::Head => {
-                let allowed = auth(&state, &req, Some(&bucket)).can_read()
-                    || state.bucket_config(&bucket).public_read
+                let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+                let allowed = (perm.can_read() && key_prefix_allows(&access_key, &key))
+                    || public_allowed(&state, &bucket, &key)
+                    || library_cookie_allows(&state, &req, &bucket, &key)
                     || presigned_ok(&state, &method_str, &bucket, &key, &query)
                     || presigned_ok(&state, "GET", &bucket, &key, &query);
                 if !allowed { return err(req, 403, "read required"); }
@@ -2727,7 +3274,8 @@ fn handle(state: Arc<State>, mut req: Request) {
                 return;
             }
             Method::Delete => {
-                if !auth(&state, &req, Some(&bucket)).can_write() { return err(req, 403, "write required"); }
+                let (perm, access_key) = auth_with_key(&state, &req, Some(&bucket));
+                if !perm.can_write() || !key_prefix_allows(&access_key, &key) { return err(req, 403, "write required"); }
                 if let Some(m) = state.latest_meta(&bucket, &key, query.get("versionId").map(|v| v.as_str())) {
                     if is_locked(&m) { return err(req, 403, "object locked (retention/legal hold)"); }
                 }
@@ -2804,7 +3352,7 @@ fn main() {
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let admin: AdminKeyState = fs::read_to_string(cfg.data_dir.join("admin-key.json")).ok()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let state = Arc::new(State { cfg: cfg.clone(), keys: Mutex::new(keys), admin: Mutex::new(admin), started: now() });
+    let state = Arc::new(State { cfg: cfg.clone(), keys: Mutex::new(keys), admin: Mutex::new(admin), started: now(), access_failures: Mutex::new(HashMap::new()) });
     let server = Server::http(&cfg.addr).expect("bind failed");
     println!("tinybucket {} listening on {} data={}", VERSION, cfg.addr, cfg.data_dir.display());
     let server = Arc::new(server);
@@ -2878,6 +3426,117 @@ mod tests {
         assert_eq!(file_kind("mobile/dukani-pos-2.0.28.apk"), "Android app");
         assert_eq!(file_kind("mobile/version.json"), "Update manifest");
         assert!(platform_icon("Android").contains("<svg"));
+    }
+    #[test]
+    fn library_header_branding() {
+        let page = library_page("TinyBucket Library", "sub", &[], "");
+        assert!(page.contains(LIBRARY_LOGO_SVG));
+        assert!(!page.contains(">TB<"));
+        assert!(!page.contains("<a href=\"/dukani\">Dukani POS</a>"));
+    }
+    #[test]
+    fn new_bucket_config_defaults_private() {
+        let cfg = BucketConfig::default();
+        assert!(!cfg.public_read && cfg.public_prefixes.is_empty());
+        let src = include_str!("main.rs");
+        assert!(src.contains("state.ensure_bucket_config(&name)"));
+        assert!(src.contains("library_visible"));
+    }
+    #[test]
+    fn bucket_list_reports_visibility() {
+        // Guard: admin list carries visibility so private/partly-public
+        // buckets (e.g. wolan) are explainable in the console, not missing.
+        let src = include_str!("main.rs");
+        assert!(src.contains("\"visibility\": visibility"));
+        assert!(src.contains("\"public_prefixes\": cfg.public_prefixes,\n                        \"library_visible\""));
+        assert!(src.contains("\"config_present\""));
+    }
+    #[test]
+    fn scoped_key_defaults_and_rules() {
+        // Old keys.json rows load unscoped, never-expiring, unrevoked.
+        let old: AccessKey = serde_json::from_str(
+            r#"{"id":"tb_x","secret_hash":"h","bucket":"b","permission":"read","created":1}"#).unwrap();
+        assert_eq!(old.label, "");
+        assert_eq!(old.prefix, "");
+        assert_eq!(old.expires, 0);
+        assert!(!old.revoked);
+        assert!(old.is_active_at(u64::MAX - 1));
+        assert!(old.allows_object("anything/at/all.txt"));
+
+        let mut k = old.clone();
+        k.prefix = "private/".to_string();
+        assert!(k.allows_object("private/secret.txt"));
+        assert!(!k.allows_object("other/secret.txt"));
+        assert!(!k.allows_object("private2/secret.txt"));
+
+        k.expires = 1_000;
+        assert!(k.is_active_at(999));
+        assert!(!k.is_active_at(1_000));
+        assert!(!k.is_active_at(1_001));
+        k.expires = 0;
+        k.revoked = true;
+        assert!(!k.is_active_at(1));
+
+        assert!(valid_key_prefix(""));
+        assert!(valid_key_prefix("private/"));
+        assert!(!valid_key_prefix("/private/"));
+        assert!(!valid_key_prefix("../private/"));
+        assert!(!valid_key_prefix("private/../other/"));
+    }
+    #[test]
+    fn library_cookie_sign_verify() {
+        let secret = b"test-signing-secret";
+        let exp = library_cookie_exp(0, 1_000);
+        assert_eq!(exp, 1_000 + 12 * 3600);
+        // Cookie never outlives the key.
+        assert_eq!(library_cookie_exp(2_000, 1_000), 2_000);
+
+        let value = library_cookie_value(secret, "tb_abc", exp);
+        assert_eq!(verify_library_cookie(secret, &value, 1_000),
+            Some(("tb_abc".to_string(), exp)));
+        // Expired, tampered and wrong-secret cookies all fail.
+        assert_eq!(verify_library_cookie(secret, &value, exp), None);
+        let tampered = format!("{}0", &value[..value.len() - 1]);
+        assert_eq!(verify_library_cookie(secret, &tampered, 1_000), None);
+        assert_eq!(verify_library_cookie(b"other-secret", &value, 1_000), None);
+        assert_eq!(verify_library_cookie(secret, "garbage", 1_000), None);
+        assert_eq!(verify_library_cookie(secret, "", 1_000), None);
+    }
+    #[test]
+    fn library_access_nav_and_form() {
+        let page = library_page("TinyBucket Library", "sub", &[], "");
+        assert!(page.contains("<a href=\"/library/access\">Private access</a>"));
+        let src = include_str!("main.rs");
+        assert!(src.contains("name=\\\"key\\\" type=\\\"password\\\""));
+        assert!(src.contains("HttpOnly; Secure; SameSite=Lax"));
+    }
+    #[test]
+    fn library_access_rate_limit() {
+        // 4 failures: still allowed. 5th inside window: locked until the
+        // oldest leaves the 15-minute window.
+        let f = vec![100, 200, 300, 400];
+        assert_eq!(access_retry_after(&f, 500, 5, 900), None);
+        let f = vec![100, 200, 300, 400, 500];
+        assert_eq!(access_retry_after(&f, 500, 5, 900), Some(500));
+        assert_eq!(access_retry_after(&f, 999, 5, 900), Some(1));
+        assert_eq!(access_retry_after(&f, 1000, 5, 900), None);
+        // Old failures outside the window never lock.
+        assert_eq!(access_retry_after(&[1, 2, 3, 4, 5], 10_000, 5, 900), None);
+        // Client identity: X-Real-IP trusted only from loopback proxy.
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ext: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(access_client_ip(Some(lo), Some("198.51.100.7"), None), "198.51.100.7");
+        assert_eq!(access_client_ip(Some(ext), Some("198.51.100.7"), None), "203.0.113.9");
+        assert_eq!(access_client_ip(Some(lo), Some("not-an-ip"), None), "127.0.0.1");
+        assert_eq!(access_client_ip(None, Some("198.51.100.7"), None), "unknown");
+        // Behind Cloudflare: edge peer + CF-Connecting-IP = real client;
+        // spoofed CF header from a non-Cloudflare peer is ignored.
+        assert_eq!(access_client_ip(Some(lo), Some("104.16.0.5"),
+            Some("198.51.100.7")), "198.51.100.7");
+        assert_eq!(access_client_ip(Some(lo), Some("198.51.100.9"),
+            Some("203.0.113.55")), "198.51.100.9");
+        assert!(is_cloudflare_ip("104.16.0.5".parse().unwrap()));
+        assert!(!is_cloudflare_ip("198.51.100.7".parse().unwrap()));
     }
     #[test]
     fn hash_known() {
