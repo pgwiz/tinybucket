@@ -1,14 +1,14 @@
 <!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TinyBucket API docs</title><style>
-*{box-sizing:border-box}body{font-family:system-ui,sans-serif;max-width:920px;margin:0 auto;padding:24px;line-height:1.55;color:#17202a;background:#fff;overflow-wrap:anywhere}
-h1{margin-bottom:4px}h2{margin-top:32px;border-bottom:2px solid #e31e24;padding-bottom:6px}
-code,pre{background:#f3f5f7;border-radius:3px}code{padding:2px 6px;overflow-wrap:anywhere}pre{padding:14px;overflow:auto;max-width:100%}
-table{border-collapse:collapse;width:100%;table-layout:fixed}td,th{border:1px solid #dde3e8;padding:8px;text-align:left;vertical-align:top;overflow-wrap:anywhere}th:nth-child(1),td:nth-child(1){width:26%}th:nth-child(2),td:nth-child(2){width:37%}th:nth-child(3),td:nth-child(3){width:37%}
-.warn{background:#fff4e5;border:1px solid #f0b429;border-radius:3px;padding:14px}
+*{box-sizing:border-box}body{font-family:system-ui,sans-serif;max-width:880px;margin:0 auto;padding:32px 24px 48px;line-height:1.6;font-size:15px;color:#17202a;background:#fff;overflow-wrap:anywhere}
+p{margin:12px 0}.back{margin:0}h1{font-size:32px;line-height:1.15;margin:16px 0 12px}h2{font-size:22px;line-height:1.25;margin:32px 0 12px;border-bottom:2px solid #e31e24;padding-bottom:8px}
+code,pre{background:#f3f5f7;border-radius:3px}code{padding:2px 6px;overflow-wrap:anywhere}pre{padding:16px;margin:12px 0;overflow:auto;max-width:100%;line-height:1.55}
+table{border-collapse:collapse;width:100%;table-layout:fixed;margin:12px 0}td,th{border:1px solid #dde3e8;padding:10px 12px;text-align:left;vertical-align:top;overflow-wrap:anywhere}th:nth-child(1),td:nth-child(1){width:26%}th:nth-child(2),td:nth-child(2){width:37%}th:nth-child(3),td:nth-child(3){width:37%}
+.warn{background:#fff4e5;border:1px solid #f0b429;border-radius:3px;padding:16px;margin:16px 0}
 a{color:#c1121f}.m{font-weight:700}
-@media(max-width:560px){body{padding:16px 12px}td,th{padding:7px 5px;font-size:13px}pre{padding:10px;font-size:12.5px}}
+@media(max-width:560px){body{padding:20px 16px 40px}h1{font-size:28px}h2{margin-top:24px}td,th{padding:8px;font-size:13px}pre{padding:12px;font-size:12.5px}}
 </style></head><body>
-<p><a href="/">← TinyBucket</a></p><h1>TinyBucket API</h1>
+<p class="back"><a href="/">← TinyBucket</a></p><h1>TinyBucket API</h1>
 <p>Frontend: <a href="https://tinybucket.wpg.qzz.io">tinybucket.wpg.qzz.io</a> · Backend endpoint: <code>https://bucket.pgwiz.cloud</code> · Public library: <a href="https://bucket.pgwiz.cloud/library">/library</a></p>
 <div class="warn"><b>Flag rule:</b> a key that was shown, shared or sent in chat must be <b>flagged</b>. Only flagged keys can be rotated. When you connect with a flagged admin key - or flagged access keys exist - TinyBucket prompts you to rotate. Rotation shows the new secret once and kills the old secret immediately.</div>
 <h2>Auth</h2><p>Admin calls use <code>Authorization: Bearer &lt;admin-key&gt;</code>. Access-key calls use <code>Authorization: Bearer &lt;key-id&gt;.&lt;secret&gt;</code> (the <code>token</code> returned at creation/rotation), <code>Bearer &lt;secret&gt;</code> alone, or the pair <code>X-Access-Key-Id</code> + <code>X-Access-Key-Secret</code>. Access keys are scoped to one bucket only - a key for bucket A gets 403 on bucket B - with a permission and optional quota; the secret is shown once at creation/rotation. Never put a real key in docs, code or screenshots - if you do, flag it, then rotate it.</p>

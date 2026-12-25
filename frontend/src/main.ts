@@ -116,13 +116,13 @@ document.querySelector('#app')!.innerHTML = `
   <section class="card">
     <div class="sect"><h2>${icon('overview')} Connect</h2></div>
     <div class="form">
-      <div class="row">
+      <div class="connect-row">
         <input id="endpoint" placeholder="https://bucket.pgwiz.cloud (backend endpoint)" />
         <input id="admin" type="password" placeholder="Admin key" />
         <button id="connect" class="primary">Connect</button>
       </div>
       <p class="hint">Endpoint + admin key stay in this browser only. Backend is the precompiled Rust binary on your VPS.</p>
-      <div class="row" id="admin-key-row" style="margin-top:10px">
+      <div class="row" id="admin-key-row">
         <span class="hint" id="admin-key-status">Admin key: connect to check flag/generation.</span>
         <button id="flag-admin-key">${icon('flag')} Flag admin key</button>
       </div>
@@ -133,12 +133,12 @@ document.querySelector('#app')!.innerHTML = `
     <div class="sect"><h2>${icon('library')} Public library</h2></div>
     <div class="form">
       <p class="hint">Visually browse public buckets like a library - folders, versions and platforms, no login. Private buckets never appear.</p>
-      <div class="row" style="margin-top:8px">
+      <div class="library-row">
         <a class="primary-btn" id="open-library" href="https://bucket.pgwiz.cloud/library" target="_blank" rel="noopener">${icon('library')} Open library</a>
         <a class="primary-btn" id="open-private-access" href="https://bucket.pgwiz.cloud/library/access" target="_blank" rel="noopener">${icon('keys')} Private access</a>
         <a class="primary-btn" href="/api-docs.html">${icon('audit')} API docs</a>
       </div>
-      <p class="hint mono" id="library-urls" style="margin-top:8px">https://bucket.pgwiz.cloud/library</p>
+      <p class="hint mono" id="library-urls">https://bucket.pgwiz.cloud/library</p>
     </div>
   </section>
 </div>
@@ -162,7 +162,7 @@ document.querySelector('#app')!.innerHTML = `
       <label class="upload primary-btn">${icon('plus')} Upload<input id="upload" type="file" hidden /></label></div>
     <div class="searchwrap"><label class="search">${icon('search')}<input id="object-search" type="search" placeholder="Search objects" aria-label="Search objects" autocomplete="off"></label>
     <p class="count" id="object-count"></p></div>
-    <div class="form"><div class="row">
+    <div class="form"><div class="object-actions">
       <button id="toggle-versioning">Toggle versioning</button>
       <button id="toggle-public">Toggle public read</button>
       <button id="show-versions">Versions</button>
@@ -216,7 +216,7 @@ document.querySelector('#app')!.innerHTML = `
   <div class="alertcard" id="flagged-keys-alert" hidden>
     <div class="kicker">Rotate keys</div><h3>Flagged keys need rotation.</h3>
     <p id="flagged-keys-text"></p>
-    <p style="margin-top:6px">Rotate from a key row menu (three dots, right-click or long-press): hold 3 seconds, then tick the checkbox. The new secret is shown once and the old secret dies immediately.</p>
+    <p>Rotate from a key row menu (three dots, right-click or long-press): hold 3 seconds, then tick the checkbox. The new secret is shown once and the old secret dies immediately.</p>
   </div>
   <section class="card">
     <div class="sect"><h2>${icon('keys')} Access keys and quotas</h2></div>
@@ -228,7 +228,7 @@ document.querySelector('#app')!.innerHTML = `
     <div class="sect"><h2>${icon('plus')} Generate key</h2></div>
     <div class="form">
       <p class="hint">For bucket: <b id="key-bucket-label">pick a bucket first</b></p>
-      <form id="new-key" class="inline" style="margin-top:8px">
+      <form id="new-key">
         <select name="permission" aria-label="Permission"><option>readwrite</option><option>read</option><option>write</option></select>
         <input name="quota_mb" type="number" min="0" step="1" placeholder="quota MB (0 = none)" />
         <button class="primary">${icon('keys')} Create for bucket</button>
@@ -300,7 +300,7 @@ document.querySelector('#app')!.innerHTML = `
   <div class="kicker">Confirm - harmful operation</div><h3 id="popuptitle">Confirm</h3><p id="popupbody"></p>
   <label class="check"><input type="checkbox" id="allow-box"><span id="allow-label">I understand this cannot be undone.</span></label>
   <div class="actions"><button id="popup-cancel">Cancel</button><button class="primary" id="popup-confirm" disabled>Confirm</button></div>
-  <p class="hint" style="margin-top:8px">The confirm button stays off until the checkbox is ticked. Cancel does nothing.</p>
+  <p class="hint">The confirm button stays off until the checkbox is ticked. Cancel does nothing.</p>
 </div></div>
 <div id="toast"></div>`;
 
@@ -339,7 +339,7 @@ function openSheet(title: string, sub: string, actions: (MenuAction | null)[]) {
            <span class="holdtrack"><span class="holdfill"></span></span>${icon(a.icon)}
            <span>Hold 3 seconds: ${esc(a.label)}<small>${esc(a.sub || 'Release early and it cancels. Then a popup asks for a checkbox.')}</small></span>
            <span class="holdsecs">3.0s</span></button>`
-      : `<button class="act" data-act="${i}" ${a.disabled ? 'disabled' : ''}>${icon(a.icon)}<span>${esc(a.label)}${a.sub ? `<small style="display:block;color:var(--muted);font-size:12px;margin-top:2px">${esc(a.sub)}</small>` : ''}</span></button>`
+      : `<button class="act" data-act="${i}" ${a.disabled ? 'disabled' : ''}>${icon(a.icon)}<span>${esc(a.label)}${a.sub ? `<small class="act-sub">${esc(a.sub)}</small>` : ''}</span></button>`
   ).join('');
   acts.querySelectorAll<HTMLElement>('[data-act]').forEach((el) => {
     const a = actions[Number(el.dataset.act)]!;
@@ -456,7 +456,7 @@ async function deleteObject(key: string) {
 }
 async function viewSnapshot(id: string) {
   const m = await api(`/api/buckets/${currentBucket}/snapshots/${id}`);
-  $('#snapshot-detail').innerHTML = `<p class="hint" style="padding:10px 12px 0">Snapshot ${esc(m.name || m.id)} - ${m.objects.length} objects, ${fmtBytes(m.total_bytes)}</p>`
+  $('#snapshot-detail').innerHTML = `<p class="hint detail-head">Snapshot ${esc(m.name || m.id)} - ${m.objects.length} objects, ${fmtBytes(m.total_bytes)}</p>`
     + m.objects.slice(0, 50).map((o: any) => `
       <div class="item"><span class="rowic">${icon('objects')}</span>
       <span class="main"><span class="name">${esc(o.key)}</span>
@@ -756,7 +756,7 @@ function showKeyBox(o: { title: string; token: string; bucket: string; permissio
   box.innerHTML = `<div class="tokenbox">
     <h3>${esc(o.title)} - copy now, shown once</h3>
     <code class="mono tokenval">${esc(o.token)}</code>
-    <div class="row">
+    <div class="token-actions">
       <button id="kb-copy-token">${icon('copy')} Copy token</button>
       <button id="kb-copy-msg">${icon('copy')} Copy message</button>
       <a class="primary-btn" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(msg)}">${icon('chat')} WhatsApp</a>
