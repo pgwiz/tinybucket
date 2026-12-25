@@ -36,9 +36,12 @@ async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data as T;
 }
-const fmtBytes = (n: number) =>
-  n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB`
-  : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
+const fmtBytes = (n: number) => {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${i === 0 ? v : v.toFixed(v >= 100 ? 1 : 2)} ${units[i]}`;
+};
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 const when = (ts: number) => ts ? new Date(ts * 1000).toLocaleString() : '-';
 const pct = (used: number, total: number) => total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
@@ -86,7 +89,7 @@ document.querySelector('#app')!.innerHTML = `
 <header>
   <div class="brand">
     <img class="brand-logo" src="/logo.svg" alt="TinyBucket logo" width="30" height="30" />
-    <div><h1>Tiny<b>Bucket</b></h1><p>Custom backup storage - <span id="brand-version">backend</span></p></div>
+    <div><h1>Tiny<b>Bucket</b></h1><p>Custom backup storage<span> - <span id="brand-version">backend</span></span></p></div>
   </div>
   <div class="health"><span id="dot"></span><span id="health-text">not connected</span></div>
   <button class="iconbtn" id="refresh-all" aria-label="Refresh">${icon('refresh')}</button>
@@ -306,7 +309,7 @@ function toast(msg: string, bad = false) {
   t.textContent = msg;
   t.className = bad ? 'show bad' : 'show';
   anime({ targets: t, translateY: [16, 0], opacity: [0, 1], duration: 350, easing: 'easeOutCubic' });
-  setTimeout(() => t.classList.remove('show'), 4200);
+  setTimeout(() => { t.classList.remove('show'); anime({ targets: t, opacity: 0, duration: 250, easing: 'easeOutCubic' }); }, 4200);
 }
 function animateIn(sel: string) {
   anime({ targets: sel, translateY: [14, 0], opacity: [0, 1], delay: anime.stagger(60), duration: 500, easing: 'easeOutCubic' });
@@ -564,7 +567,10 @@ document.addEventListener('pointermove', (e) => {
 async function refresh() {
   const health = await api('/healthz');
   $('#dot').className = 'on';
-  $('#health-text').textContent = `v${health.version} · up ${health.uptime_s}s`;
+  const up = health.uptime_s >= 86400 ? `${Math.floor(health.uptime_s / 86400)}d`
+    : health.uptime_s >= 3600 ? `${Math.floor(health.uptime_s / 3600)}h`
+    : health.uptime_s >= 60 ? `${Math.floor(health.uptime_s / 60)}m` : `${health.uptime_s}s`;
+  $('#health-text').textContent = `v${health.version} - up ${up}`;
   $('#brand-version').textContent = `backend v${health.version}`;
   const stats = await api('/api/stats');
   countUp($('#st-buckets'), stats.buckets, String);

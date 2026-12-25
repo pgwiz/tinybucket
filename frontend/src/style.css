@@ -15,16 +15,17 @@ a{color:inherit;text-decoration:none}
 /* Slim top bar - no top nav, bottom nav only */
 header{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:10px;
   padding:9px 12px;background:rgba(15,15,15,.97);border-bottom:1px solid var(--border)}
-.brand{display:flex;gap:9px;align-items:center;min-width:0}
+.brand{display:flex;gap:9px;align-items:center;min-width:0;flex:1 1 auto}
+.brand>div{min-width:0}
 .brand-logo{width:30px;height:30px;flex:0 0 auto;transform-origin:50% 20%}
 .brand h1{margin:0;font-size:17px;font-weight:800;letter-spacing:.01em;white-space:nowrap}
 .brand h1 b{color:var(--red)}
 .brand p{margin:0;color:var(--muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.health{display:flex;gap:7px;align-items:center;color:var(--muted);font-size:12px;margin-left:auto;min-width:0}
+.health{display:flex;gap:7px;align-items:center;color:var(--muted);font-size:12px;margin-left:auto;min-width:0;flex:0 0 auto}
 .health span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #dot{width:9px;height:9px;flex:0 0 auto;border-radius:3px;background:#57534e}
 #dot.on{background:var(--green);box-shadow:0 0 8px var(--green)}
-.iconbtn{width:40px;height:40px;flex:0 0 auto;display:grid;place-items:center;padding:0;
+.iconbtn{width:44px;height:44px;flex:0 0 auto;display:grid;place-items:center;padding:0;
   border:1px solid var(--border);background:#1a1a1a;color:var(--text);border-radius:3px;cursor:pointer}
 .ic{display:inline-flex;flex:0 0 auto}
 .ic svg{width:19px;height:19px}
@@ -39,14 +40,18 @@ header{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:10px;
   .head h2{font-size:34px}
   .rowitem,.kv{padding-left:22px;padding-right:22px}
   .alertcard{margin-left:22px;margin-right:22px}
+  .item,.rowitem{padding-left:22px;padding-right:22px}
+  .empty{padding-left:22px;padding-right:22px}
+  .progress{margin-left:22px;margin-right:22px}
+  #tier-candidates>.hint{padding-left:22px;padding-right:22px}
 }
 
 /* KPI - always one line, equal columns, type scales with screen */
 .stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;
   background:var(--border);border-bottom:1px solid var(--border)}
-.stats>div{background:var(--surface);padding:clamp(7px,2vw,12px) clamp(5px,2vw,16px);min-width:0}
-.stats b{font-size:clamp(12px,4vw,24px);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.stats span{color:var(--muted);font-size:clamp(7px,2.1vw,10px);letter-spacing:.07em;font-weight:600;
+.stats>div{background:var(--surface);padding:clamp(7px,2vw,12px) clamp(4px,1.6vw,16px);min-width:0}
+.stats b{font-size:clamp(11px,3.2vw,24px);letter-spacing:-.02em;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stats span{color:var(--muted);font-size:clamp(6.5px,1.85vw,10px);letter-spacing:.05em;font-weight:600;
   text-transform:uppercase;white-space:nowrap;display:block;overflow:hidden;text-overflow:ellipsis}
 
 .panel{display:block;min-width:0}
@@ -54,17 +59,17 @@ header{position:sticky;top:0;z-index:6;display:flex;align-items:center;gap:10px;
 .card{border-bottom:1px solid var(--border);min-width:0}
 .sect{display:flex;align-items:center;gap:10px;padding:16px 12px 6px;flex-wrap:wrap}
 .sect h2,.sect h3{margin:0;font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);
-  display:flex;align-items:center;gap:7px;min-width:0;overflow-wrap:anywhere}
-.sect .ic{color:var(--red)}
+  display:flex;align-items:flex-start;gap:7px;min-width:0;overflow-wrap:anywhere;flex:1 1 110px;line-height:1.5}
+.sect .ic{color:var(--red);margin-top:-2px}
 .sect .sp{flex:1}
 .form{padding:6px 12px 14px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 @media(max-width:560px){.grid{grid-template-columns:1fr}}
 label.fl{display:block;font-size:12px;color:var(--muted);margin:10px 0 5px;font-weight:600}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.row input{flex:1 1 200px;min-width:0}
+.row input{flex:1 1 110px;min-width:0}
 .inline{display:flex;gap:8px;flex-wrap:wrap;align-items:center;min-width:0}
-.inline input{flex:1 1 140px;min-width:0}
+.inline input{flex:1 1 110px;min-width:0}
 .hint,.empty{color:var(--muted);font-size:12.5px;line-height:1.45;overflow-wrap:anywhere}
 .empty{padding:20px 12px;text-align:center;margin:0}
 .mono{font-family:ui-monospace,SFMono-Regular,monospace;font-size:12.5px;overflow-wrap:anywhere}
@@ -93,13 +98,14 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .search .ic svg{width:18px;height:18px}
 .search input{flex:1;min-width:0;border:0;background:none;padding:0;min-height:42px;outline:0;font-size:.95rem}
 .search input::placeholder{color:#737373}
-.count{margin:6px 0 0;font-family:ui-monospace,monospace;font-size:.75rem;color:#737373;min-height:1em}
+.count{margin:6px 0 0;font-family:ui-monospace,monospace;font-size:.75rem;color:#8a8580;min-height:1em}
 @media(max-width:700px){.search{width:min(235px,72vw)}}
 @media(prefers-reduced-motion:reduce){.search{transition:none}}
 
 /* Compact rows */
 .list{display:flex;flex-direction:column;min-width:0}
-.item,.rowitem{display:flex;align-items:center;gap:11px;padding:10px 12px;min-height:58px;width:100%;
+#tier-candidates>.hint{padding:10px 12px 0;margin:0}
+.item,.rowitem{display:flex;align-items:flex-start;gap:11px;padding:10px 12px;min-height:58px;width:100%;
   background:none;color:inherit;text-align:left;border:0;border-bottom:1px solid var(--hair);
   border-radius:3px;min-width:0;font-weight:400}
 button.item{cursor:pointer}
@@ -112,7 +118,7 @@ button.item{cursor:pointer}
 .main .meta{display:block;color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere;line-height:1.4}
 .item .name{font-weight:650;overflow-wrap:anywhere}
 .item .meta{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
-.kebab{width:40px;height:44px;flex:0 0 auto;display:grid;place-items:center;background:none;border:0;
+.kebab{width:40px;height:44px;flex:0 0 auto;display:grid;place-items:center;background:none;border:0;margin-top:-7px;
   color:var(--muted);padding:0;min-height:44px;border-radius:3px;cursor:pointer}
 .kebab svg{width:20px;height:20px;fill:currentColor;stroke:none}
 .item.col{flex-direction:column;align-items:stretch;gap:8px}
@@ -138,9 +144,9 @@ button.item{cursor:pointer}
 
 /* Progress */
 .progress{position:relative;background:var(--elevated);border:1px solid var(--border);
-  border-radius:3px;height:34px;margin:10px 12px;overflow:hidden}
+  border-radius:3px;min-height:34px;margin:10px 12px;overflow:hidden}
 #progress-bar{position:absolute;inset:0;width:0;background:var(--red);opacity:.55;transition:width .2s;border-radius:3px}
-#progress-text{position:relative;display:block;padding:8px 12px;font-size:13px;overflow-wrap:anywhere}
+#progress-text{position:relative;display:block;padding:8px 12px;font-size:13px;line-height:1.4;overflow-wrap:anywhere}
 
 /* Bottom nav - fixed at all times */
 .bottomnav{position:fixed;left:0;right:0;bottom:0;z-index:15;display:grid;grid-template-columns:repeat(5,1fr);
@@ -163,6 +169,9 @@ button.item{cursor:pointer}
 .act{display:flex;align-items:center;gap:12px;width:100%;background:none;border:0;color:var(--text);
   font-size:15px;text-align:left;justify-content:flex-start;padding:13px 10px;border-radius:3px;min-height:50px;font-weight:550}
 .act .ic{color:var(--muted)}
+.act>span,.holdbtn>span{min-width:0;overflow-wrap:anywhere}
+.act{align-items:flex-start}
+.act .ic{margin-top:1px}
 .act.danger{color:var(--red-bright)}
 .act:disabled{opacity:.45}
 .sep{height:1px;background:var(--border);margin:5px 10px}
@@ -176,7 +185,7 @@ button.item{cursor:pointer}
 .holdbtn .holdfill{display:block;height:100%;width:0;background:#fff;border-radius:3px}
 .holdbtn.holding{border-color:var(--red)}
 .holdbtn.holding .holdfill{background:#fbbf24}
-.holdbtn .holdsecs{margin-left:auto;font-family:ui-monospace,monospace;font-size:15px;font-weight:700;min-width:44px;text-align:right;flex:0 0 auto}
+.holdbtn .holdsecs{margin-left:auto;flex:0 0 auto;font-family:ui-monospace,monospace;font-size:15px;font-weight:700;min-width:44px;text-align:right;flex:0 0 auto}
 .holdbtn small{display:block;color:#fca5a5;font-weight:500;font-size:12px;margin-top:2px}
 .act.holdbtn{margin-top:6px}
 .popupwrap{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;z-index:30;
@@ -200,3 +209,17 @@ button.item{cursor:pointer}
 #toast.show{opacity:1}
 #toast.bad{border-left-color:var(--red)}
 footer{color:var(--muted);text-align:center;padding:16px 12px 20px;font-size:12.5px;line-height:1.5;overflow-wrap:anywhere}
+
+@media(max-width:520px){.brand p span{display:none}.brand p{white-space:nowrap}}
+
+/* Desktop edge alignment (must come last: earlier 22px rules were
+   overridden by later padding shorthands, so rows sat at 12px) */
+@media(min-width:760px){
+  header,.head,.sect,.form,.searchwrap{padding-left:22px;padding-right:22px}
+  .item,.rowitem{padding-left:22px;padding-right:22px}
+  .empty{padding-left:22px;padding-right:22px}
+  .progress{margin-left:22px;margin-right:22px}
+  .alertcard{margin-left:22px;margin-right:22px}
+  #tier-candidates>.hint{padding-left:22px;padding-right:22px}
+  .stats>div{padding-left:22px;padding-right:22px}
+}
